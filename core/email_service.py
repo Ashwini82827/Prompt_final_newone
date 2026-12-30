@@ -279,8 +279,19 @@ class EmailNotificationService:
         evt = str(event_type or "SECURITY_ALERT").upper()
         ts = timestamp or time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
         det_cat = category or cls._infer_category(triggered_rules)
-        rules_str = ", ".join(str(r) for r in (triggered_rules or [])[:8]) or "None"
-        det_reason = str(reason or rules_str or f"Security policy decision: {policy_decision}")[:300]
+        raw_rules = [str(r) for r in (triggered_rules or [])[:8]]
+        if evt in ("FLAGGED_REQUEST", "REPEATED_SUSPICIOUS_ACTIVITY"):
+            # Strip quoted prompt snippets like ('...') so confidential prompt fragments never appear in FLAG/repeated alerts
+            sanitized_rules = [re.sub(r"\s*\([^)]*'[^)]*\)", "", rule).strip() for rule in raw_rules]
+            rules_str = ", ".join(sanitized_rules) or "None"
+            det_reason = (
+                f"Suspicious request held pending administrator approval ({det_cat}, risk {float(risk_score):.1f}/100)."
+                if evt == "FLAGGED_REQUEST"
+                else str(reason or f"Repeated suspicious activity ({det_cat})")[:300]
+            )
+        else:
+            rules_str = ", ".join(raw_rules) or "None"
+            det_reason = str(reason or rules_str or f"Security policy decision: {policy_decision}")[:300]
 
         if evt == "FLAGGED_REQUEST":
             alert_title = "Administrator Approval Required (Pending FLAG Review)"
@@ -362,7 +373,10 @@ class EmailNotificationService:
     def _is_duplicate(self, event_type: str, request_id: str) -> bool:
         now = time.time()
         ttl = self._dedup_window()
-        key = (str(event_type).upper(), str(request_id or ""))
+        evt_norm = str(event_type or "").upper()
+        if evt_norm == "CRITICAL_ATTACK":
+            evt_norm = "BLOCKED_REQUEST"
+        key = (evt_norm, str(request_id or ""))
         with self._lock:
             expired = [k for k, ts in self._dedup_cache.items() if (now - ts) > ttl]
             for k in expired:

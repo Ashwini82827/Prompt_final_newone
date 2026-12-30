@@ -616,9 +616,12 @@
         }
     }
 
+    const SETTINGS_IS_ADMIN = {{ 'true' if is_admin else 'false' }};
     document.addEventListener('DOMContentLoaded', () => {
         loadConfigChangeHistory();
-        loadNotificationHistory();
+        if (SETTINGS_IS_ADMIN) {
+            loadNotificationHistory();
+        }
     });
 </script>
 {% endblock %}
