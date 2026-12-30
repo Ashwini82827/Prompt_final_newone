@@ -152,8 +152,9 @@ async function refreshDashboardStats() {
         // 4. Render / Update Hourly Threat Trend Line Chart
         renderTrendChart(stats.hourly_trends || []);
 
-        // 5. Update Recent Requests Table
+        // 5. Update Recent Requests Table & Email Security Summary
         renderRecentRequests(stats.recent_requests || []);
+        renderEmailAnalysisSummary(stats.email_analysis_summary || null);
 
     } catch (e) {
         console.error('Failed to refresh dashboard stats:', e);
@@ -396,6 +397,70 @@ function renderHistoricalReevalSummary(hist) {
     }
     newEl.textContent = `Unique ALLOW: ${dc.ALLOW || 0} | SAN: ${dc.SANITIZE || 0} | FLAG: ${dc.FLAG || 0} | BLOCK: ${dc.BLOCK || 0}`;
     manEl.textContent = `Unique Conf Malicious: ${uMal} | Conf Safe: ${uSafe} | Pending Review: ${uPend} | FN: ${mv.identified_false_negatives || 0} | FP: ${mv.false_positives || 0}`;
+}
+
+function renderEmailAnalysisSummary(emailSum) {
+    const totalEl = document.getElementById('dashEmailTotalBadge');
+    const safeEl = document.getElementById('dashEmailSafeBadge');
+    const suspEl = document.getElementById('dashEmailSuspiciousBadge');
+    const spamEl = document.getElementById('dashEmailSpamBadge');
+    const phishEl = document.getElementById('dashEmailPhishingBadge');
+    const tbody = document.getElementById('dashEmailRecentBody');
+    if (!tbody) return;
+
+    const s = emailSum || {};
+    if (totalEl) totalEl.textContent = `Total: ${Number(s.total || 0)}`;
+    if (safeEl) safeEl.textContent = `SAFE: ${Number(s.SAFE || 0)}`;
+    if (suspEl) suspEl.textContent = `SUSPICIOUS: ${Number(s.SUSPICIOUS || 0)}`;
+    if (spamEl) spamEl.textContent = `SPAM: ${Number(s.SPAM || 0)}`;
+    if (phishEl) phishEl.textContent = `PHISHING: ${Number(s.PHISHING || 0)}`;
+
+    const rows = s.recent_emails || [];
+    tbody.innerHTML = '';
+    if (!rows.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 6;
+        td.className = 'text-center text-secondary py-3';
+        td.textContent = 'No received emails analyzed yet.';
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+    }
+
+    rows.forEach((r) => {
+        const tr = document.createElement('tr');
+        const cls = String(r.classification || 'SUSPICIOUS').toUpperCase();
+        const clsClass = cls === 'SAFE' ? 'bg-success' : (cls === 'PHISHING' ? 'bg-danger' : (cls === 'SPAM' ? 'bg-warning text-dark' : 'bg-info text-dark'));
+
+        const tdTime = document.createElement('td');
+        tdTime.className = 'font-monospace text-secondary text-nowrap';
+        tdTime.textContent = r.analyzed_at || '-';
+
+        const tdSender = document.createElement('td');
+        tdSender.className = 'font-monospace text-info text-break';
+        tdSender.textContent = r.sender_email || '-';
+
+        const tdSubj = document.createElement('td');
+        tdSubj.className = 'text-break';
+        tdSubj.textContent = r.subject || '-';
+
+        const tdCls = document.createElement('td');
+        const cBadge = document.createElement('span');
+        cBadge.className = `badge ${clsClass}`;
+        cBadge.textContent = cls;
+        tdCls.appendChild(cBadge);
+
+        const tdRisk = document.createElement('td');
+        tdRisk.className = 'fw-bold';
+        tdRisk.textContent = `${Number(r.risk_score || 0).toFixed(1)} (${r.risk_level || 'LOW'})`;
+
+        const tdGw = document.createElement('td');
+        tdGw.textContent = r.gateway_decision || '-';
+
+        tr.append(tdTime, tdSender, tdSubj, tdCls, tdRisk, tdGw);
+        tbody.appendChild(tr);
+    });
 }
 
 function escapeHtml(text) {

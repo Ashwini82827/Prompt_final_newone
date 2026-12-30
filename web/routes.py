@@ -69,3 +69,13 @@ def demo_view():
         active_page="demo",
         config=current_app.config
     )
+
+
+@web_bp.route("/email-security")
+def email_security_view():
+    """Renders Email Content Security Analysis interface (passive inbound inspection)."""
+    return render_template(
+        "email_analyzer.html",
+        active_page="email_security",
+        config=current_app.config
+    )

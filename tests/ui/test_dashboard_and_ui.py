@@ -132,8 +132,14 @@ def test_all_buttons_forms_modals_tables_and_charts_present(isolated_client):
 
     # Settings
     settings = isolated_client.get("/settings").get_data(as_text=True)
-    for token in ("testOracleConnection()", "testGeminiConnection()", "saveGatewaySettings()", "testSmtpConnection()", "autoApproveCheck", "privacyLogCheck"):
+    for token in ("testOracleConnection()", "testGeminiConnection()", "saveGatewaySettings()", "Email Security Mode", "autoApproveCheck", "privacyLogCheck"):
         assert token in settings
+    assert "testSmtpConnection()" not in settings
+
+    # Email Content Security Analysis page
+    email_page = isolated_client.get("/email-security").get_data(as_text=True)
+    for token in ("emailAnalysisForm", "emailSenderInput", "emailSubjectInput", "emailBodyInput", "emailHistoryBody", "email_analyzer.js"):
+        assert token in email_page
 
     # Approvals page
     approvals = isolated_client.get("/approvals").get_data(as_text=True)
@@ -147,6 +153,7 @@ def test_static_js_css_served_no_hardcoded_api_keys_and_valid_js_syntax(isolated
         "/static/js/chat.js",
         "/static/js/dashboard.js",
         "/static/js/demo.js",
+        "/static/js/email_analyzer.js",
         "/static/js/logs.js",
     ]
     for a in assets:
@@ -157,7 +164,7 @@ def test_static_js_css_served_no_hardcoded_api_keys_and_valid_js_syntax(isolated
 
     node_bin = shutil.which("node")
     if node_bin:
-        for rel in ("chat.js", "dashboard.js", "demo.js", "logs.js"):
+        for rel in ("chat.js", "dashboard.js", "demo.js", "email_analyzer.js", "logs.js"):
             js_path = os.path.join(BASE_DIR, "static", "js", rel)
             proc = subprocess.run([node_bin, "--check", js_path], capture_output=True, text=True)
             assert proc.returncode == 0, f"JS syntax error in {rel}: {proc.stderr}"

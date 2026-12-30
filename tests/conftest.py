@@ -24,6 +24,7 @@ class InMemoryAuditOracle:
         self.reevaluation_jobs = []
         self.historical_reevaluations = {}
         self.dedup_map = {}
+        self.email_analyses = []
         self.rules = [
             {
                 "id": r["id"],
@@ -420,6 +421,29 @@ class InMemoryAuditOracle:
             if total
             else [],
             "recent_requests": self.requests[:8],
+            "email_analysis_summary": {
+                "total": len(self.email_analyses),
+                "SAFE": sum(1 for e in self.email_analyses if e.get("classification") == "SAFE"),
+                "SUSPICIOUS": sum(1 for e in self.email_analyses if e.get("classification") == "SUSPICIOUS"),
+                "SPAM": sum(1 for e in self.email_analyses if e.get("classification") == "SPAM"),
+                "PHISHING": sum(1 for e in self.email_analyses if e.get("classification") == "PHISHING"),
+                "prompt_injection_count": sum(1 for e in self.email_analyses if e.get("prompt_injection_detected")),
+                "recent_emails": [
+                    {
+                        "analysis_id": e.get("analysis_id"),
+                        "analyzed_at": e.get("analyzed_at"),
+                        "sender_email": e.get("sender_email"),
+                        "subject": e.get("subject"),
+                        "classification": e.get("classification"),
+                        "risk_score": e.get("risk_score"),
+                        "risk_level": e.get("risk_level"),
+                        "gateway_decision": e.get("gateway_decision"),
+                        "prompt_injection_detected": e.get("prompt_injection_detected"),
+                        "gemini_called": e.get("gemini_called", False),
+                    }
+                    for e in self.email_analyses[:6]
+                ],
+            },
         })
 
     def get_detection_rules(self):
@@ -660,6 +684,41 @@ class InMemoryAuditOracle:
 
     def get_notification_logs(self, limit=50):
         return self.notifications[:limit]
+
+    def save_email_analysis(
+        self,
+        analysis_record,
+        gemini_called=False,
+        gemini_summary=None,
+        output_decision="NOT_APPLICABLE",
+        session_ref=None,
+    ):
+        rec = dict(analysis_record)
+        rec["gemini_called"] = bool(gemini_called)
+        rec["gemini_summary"] = gemini_summary
+        rec["output_decision"] = output_decision
+        rec["session_ref"] = session_ref
+        self.email_analyses.insert(0, rec)
+        return True
+
+    def get_email_analyses(self, limit=50, classification=None, search_query=None):
+        rows = list(self.email_analyses)
+        if classification and str(classification).upper() in ("SAFE", "SUSPICIOUS", "SPAM", "PHISHING"):
+            cls_u = str(classification).upper()
+            rows = [r for r in rows if r.get("classification") == cls_u]
+        if search_query and str(search_query).strip():
+            q = str(search_query).strip().lower()
+            rows = [
+                r for r in rows
+                if q in str(r.get("sender_email", "")).lower() or q in str(r.get("subject", "")).lower()
+            ]
+        return rows[:max(1, min(int(limit or 50), 200))]
+
+    def get_email_analysis_by_id(self, analysis_id):
+        for r in self.email_analyses:
+            if r.get("analysis_id") == analysis_id:
+                return dict(r)
+        return None
 
     def log_output_security_event(self, output_event_id, request_id, source_app, policy_configured, action_taken, risk_score, categories, findings, explanation, outcome=None, redaction_applied=False):
         derived_outcome = outcome or (

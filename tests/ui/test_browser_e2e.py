@@ -68,7 +68,7 @@ def test_playwright_real_browser_all_pages_charts_responsive_and_chat_reload(iso
             page.on("pageerror", lambda err: page_errors.append(f"{page.url}: {err}"))
 
             # 1. Visit every route and verify clean load + desktop viewport fit
-            routes = ["/dashboard", "/chat", "/logs", "/rules", "/approvals", "/demo", "/settings"]
+            routes = ["/dashboard", "/chat", "/logs", "/rules", "/approvals", "/demo", "/email-security", "/settings"]
             for route in routes:
                 page.goto(base_url + route, wait_until="domcontentloaded")
                 page.wait_for_timeout(300)

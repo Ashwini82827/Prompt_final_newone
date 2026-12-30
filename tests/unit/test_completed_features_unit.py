@@ -131,25 +131,15 @@ def test_admin_session_login_flow_and_strict_non_admin_blocks(isolated_client, i
 
 
 def test_email_service_handles_smtp_failure_and_invalid_recipient(isolated_app, monkeypatch):
-    isolated_app.config.update({
-        "NOTIFICATIONS_ENABLED": True,
-        "SMTP_HOST": "smtp.example.com",
-        "SMTP_PORT": 587,
-        "SMTP_FROM_EMAIL": "gateway@example.com",
-        "ALERT_RECIPIENTS": "secops@example.com",
-    })
+    monkeypatch.setattr(smtplib, "SMTP", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("SMTP disabled")))
+    test_conn = isolated_app.email_service.test_connection()
+    assert test_conn["connected"] is False
+    assert test_conn["failure_category"] == "SMTP_DISABLED_BY_POLICY"
 
-    # Invalid test recipient -> VALIDATION_ERROR
-    bad_res = isolated_app.email_service.send_test_email(recipient="bad-email-format")
-    assert bad_res["sent"] is False
-    assert bad_res["status"] == "VALIDATION_ERROR"
-
-    # Simulated SMTP error never crashes caller
-    monkeypatch.setattr(smtplib, "SMTP", lambda *a, **kw: (_ for _ in ()).throw(ConnectionRefusedError("SMTP refused")))
-    fail_res = isolated_app.email_service.send_test_email(recipient="secops@example.com")
-    assert fail_res["sent"] is False
-    assert fail_res["status"] == "FAILED"
-    assert "ConnectionRefusedError" in fail_res["error"]
+    send_res = isolated_app.email_service.send_test_email(recipient="secops@example.com")
+    assert send_res["sent"] is False
+    assert send_res["status"] == "DISABLED_BY_POLICY"
+    assert send_res["failure_category"] == "SMTP_DISABLED_BY_POLICY"
 
 
 def test_rbac_multi_user_pbkdf2_and_reviewer_attribution(isolated_client, isolated_app):

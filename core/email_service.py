@@ -132,8 +132,9 @@ class EmailNotificationService:
         )
 
         return {
-            "valid": len(errors) == 0,
-            "enabled": bool(self._cfg("NOTIFICATIONS_ENABLED", False)),
+            "valid": False,
+            "enabled": False,
+            "smtp_disabled": True,
             "smtp_host": host,
             "smtp_port": port,
             "smtp_use_tls": bool(self._cfg("SMTP_USE_TLS", True)),
@@ -151,39 +152,11 @@ class EmailNotificationService:
             "last_failure_reason": (last_failure or {}).get("error_message", ""),
             "last_failure_category": (last_failure or {}).get("failure_category", ""),
             "last_failure_at": (last_failure or {}).get("timestamp", ""),
-            "errors": errors,
+            "errors": ["Outgoing SMTP email sending is disabled by gateway policy."],
         }
 
     def _open_smtp_client(self):
-        host = str(self._cfg("SMTP_HOST", "") or "").strip()
-        port = int(self._cfg("SMTP_PORT", 587) or 587)
-        timeout = max(2, int(self._cfg("SMTP_TIMEOUT_SECONDS", 10) or 10))
-        use_ssl = bool(self._cfg("SMTP_USE_SSL", False))
-        use_tls = bool(self._cfg("SMTP_USE_TLS", True))
-        username = str(self._cfg("SMTP_USERNAME", "") or "").strip()
-        password = str(self._cfg("SMTP_PASSWORD", "") or "")
-
-        client = None
-        try:
-            if use_ssl:
-                client = smtplib.SMTP_SSL(host=host, port=port, timeout=timeout)
-            else:
-                client = smtplib.SMTP(host=host, port=port, timeout=timeout)
-                client.ehlo()
-                if use_tls:
-                    client.starttls()
-                    client.ehlo()
-
-            if username and password:
-                client.login(username, password)
-            return client
-        except Exception:
-            if client is not None:
-                try:
-                    client.quit()
-                except Exception:
-                    pass
-            raise
+        raise RuntimeError("Outgoing SMTP email sending is disabled by gateway policy.")
 
     @staticmethod
     def _close_client_safely(client) -> None:
@@ -198,38 +171,12 @@ class EmailNotificationService:
                 pass
 
     def test_connection(self) -> Dict[str, Any]:
-        validation = self.validate_configuration()
-        if not validation["valid"] and validation["errors"]:
-            return {
-                "connected": False,
-                "failure_category": "CONFIG_MISSING",
-                "message": "; ".join(validation["errors"]),
-            }
-
-        client = None
-        try:
-            client = self._open_smtp_client()
-            code, _ = client.noop()
-            return {
-                "connected": True,
-                "smtp_host": validation["smtp_host"],
-                "smtp_port": validation["smtp_port"],
-                "smtp_use_tls": validation["smtp_use_tls"],
-                "message": f"SMTP connection verified (code={code}).",
-            }
-        except Exception as exc:
-            fcat = self._classify_smtp_error(exc)
-            clean_err = self._mask_secret_in_text(f"{type(exc).__name__}: {exc}")
-            logger.warning("SMTP connection test failed (%s): %s", fcat, clean_err)
-            return {
-                "connected": False,
-                "failure_category": fcat,
-                "smtp_host": validation["smtp_host"],
-                "smtp_port": validation["smtp_port"],
-                "message": f"SMTP connection failed ({fcat}): {clean_err}",
-            }
-        finally:
-            self._close_client_safely(client)
+        return {
+            "connected": False,
+            "smtp_disabled": True,
+            "failure_category": "SMTP_DISABLED_BY_POLICY",
+            "message": "Outgoing SMTP email sending is disabled. Received emails are inspected via Email Content Security Analysis.",
+        }
 
     @staticmethod
     def _infer_category(triggered_rules: Optional[List[str]]) -> str:
@@ -535,91 +482,9 @@ class EmailNotificationService:
         reason: Optional[str] = None,
         async_dispatch: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """
-        Dispatch security alert when enabled and configured, preventing duplicates.
-        Never raises or alters gateway policy decisions on SMTP failure.
-        """
+        """Outgoing SMTP security notifications are disabled by policy."""
         nid = f"notif_{uuid.uuid4().hex[:14]}"
-        evt = str(event_type or "").upper()
-
-        if not bool(self._cfg("NOTIFICATIONS_ENABLED", False)):
-            return {"sent": False, "status": "DISABLED", "notification_id": nid}
-
-        crit_min = float(self._cfg("NOTIFY_CRITICAL_RISK_MIN", 71) or 71)
-        if evt in ("BLOCKED_REQUEST", "CRITICAL_ATTACK"):
-            if not bool(self._cfg("NOTIFY_ON_BLOCK", True)) and float(risk_score or 0.0) < crit_min:
-                return {"sent": False, "status": "EVENT_DISABLED", "notification_id": nid}
-        if evt == "FLAGGED_REQUEST" and not bool(self._cfg("NOTIFY_ON_FLAG", True)):
-            return {"sent": False, "status": "EVENT_DISABLED", "notification_id": nid}
-        if evt in ("APPROVAL_APPROVED", "APPROVAL_REJECTED") and not bool(self._cfg("NOTIFY_ON_APPROVAL", True)):
-            return {"sent": False, "status": "EVENT_DISABLED", "notification_id": nid}
-
-        if self._is_duplicate(evt, request_id):
-            self._record_attempt(
-                nid, evt, request_id, "dedup", evt, "SKIPPED_DUPLICATE",
-                error_message="Duplicate notification suppressed.", attempt_count=0,
-                failure_category="DEDUP_SUPPRESSED",
-            )
-            return {"sent": False, "status": "SKIPPED_DUPLICATE", "notification_id": nid}
-
-        recipients, invalid = self.parse_recipients()
-        if invalid:
-            err = f"Invalid recipient email address(es): {', '.join(invalid)}"
-            self._record_attempt(
-                nid, evt, request_id, ", ".join(invalid), evt, "VALIDATION_ERROR",
-                error_message=err, attempt_count=0, failure_category="INVALID_RECIPIENT",
-            )
-            return {"sent": False, "status": "VALIDATION_ERROR", "failure_category": "INVALID_RECIPIENT", "error": err, "notification_id": nid}
-
-        if not recipients:
-            err = "No alert recipients (ALERT_RECIPIENTS / ADMIN_EMAIL) configured."
-            self._record_attempt(
-                nid, evt, request_id, "none", evt, "VALIDATION_ERROR",
-                error_message=err, attempt_count=0, failure_category="CONFIG_MISSING",
-            )
-            return {"sent": False, "status": "VALIDATION_ERROR", "failure_category": "CONFIG_MISSING", "error": err, "notification_id": nid}
-
-        privacy_full = bool(self._cfg("PRIVACY_LOG_FULL_PROMPT", True))
-        safe_preview = prompt_preview if privacy_full else "[REDACTED_BY_PRIVACY_POLICY]"
-        subject, plain_body, html_body = self.build_alert_template(
-            event_type=evt,
-            request_id=request_id,
-            risk_score=risk_score,
-            policy_decision=policy_decision,
-            prompt_preview=safe_preview,
-            triggered_rules=triggered_rules,
-            category=category,
-            reason=reason,
-        )
-
-        validation = self.validate_configuration()
-        if not validation["valid"]:
-            err = "; ".join(validation["errors"])
-            self._record_attempt(
-                nid, evt, request_id, ", ".join(recipients), subject, "FAILED",
-                error_message=err, attempt_count=0, failure_category="CONFIG_MISSING",
-            )
-            return {"sent": False, "status": "FAILED", "failure_category": "CONFIG_MISSING", "error": err, "notification_id": nid}
-
-        use_async = (
-            bool(async_dispatch)
-            if async_dispatch is not None
-            else (not bool(self._cfg("TESTING", False)) and bool(self._cfg("SMTP_ASYNC_DISPATCH", True)))
-        )
-        if use_async:
-            self._record_attempt(
-                nid, evt, request_id, ", ".join(recipients), subject, "QUEUED",
-                error_message=None, attempt_count=0, failure_category="NONE",
-            )
-            worker = threading.Thread(
-                target=self._execute_send,
-                args=(nid, evt, request_id, recipients, subject, plain_body, html_body),
-                daemon=True,
-            )
-            worker.start()
-            return {"sent": False, "queued": True, "status": "QUEUED", "recipients": recipients, "notification_id": nid}
-
-        return self._execute_send(nid, evt, request_id, recipients, subject, plain_body, html_body)
+        return {"sent": False, "status": "DISABLED_BY_POLICY", "notification_id": nid}
 
     def record_and_check_repeated_activity(
         self,
@@ -630,92 +495,15 @@ class EmailNotificationService:
         triggered_rules: Optional[List[str]] = None,
         async_dispatch: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """
-        Track repeated FLAG/BLOCK/high-risk events for an authenticated user or isolated session
-        and dispatch at most one REPEATED_SUSPICIOUS_ACTIVITY alert per cooldown window.
-        Uses hashed server-side actor identity — never untrusted prompt text.
-        """
-        actor_hash = hashlib.sha256(str(actor_key or "anonymous").encode("utf-8")).hexdigest()[:12]
-        now = time.time()
-        threshold = max(2, int(self._cfg("REPEATED_SUSPICIOUS_THRESHOLD", 3) or 3))
-        window_sec = max(10.0, float(self._cfg("REPEATED_SUSPICIOUS_WINDOW_SECONDS", 300) or 300))
-        cooldown_sec = max(10.0, float(self._cfg("ALERT_COOLDOWN_SECONDS", 300) or 300))
-
-        with self._lock:
-            history = [t for t in self._actor_events.get(actor_hash, []) if (now - t) <= window_sec]
-            history.append(now)
-            self._actor_events[actor_hash] = history
-            count_in_window = len(history)
-
-            if count_in_window < threshold:
-                return {"triggered": False, "count": count_in_window, "threshold": threshold}
-
-            last_alert_at = self._actor_cooldowns.get(actor_hash, 0.0)
-            if (now - last_alert_at) < cooldown_sec:
-                return {
-                    "triggered": False,
-                    "cooldown_active": True,
-                    "count": count_in_window,
-                    "status": "SKIPPED_COOLDOWN",
-                }
-            self._actor_cooldowns[actor_hash] = now
-
-        return self.notify_security_event(
-            event_type="REPEATED_SUSPICIOUS_ACTIVITY",
-            request_id=request_id,
-            risk_score=risk_score,
-            policy_decision=policy_decision,
-            prompt_preview="",
-            triggered_rules=triggered_rules,
-            category="REPEATED_SUSPICIOUS_ACTIVITY",
-            reason=(
-                f"Detected {count_in_window} suspicious/blocked events within "
-                f"{int(window_sec)}s from session fingerprint sess_{actor_hash}."
-            ),
-            async_dispatch=async_dispatch,
-        )
+        """Outgoing repeated-activity SMTP emails are disabled by policy."""
+        return {"triggered": False, "status": "DISABLED_BY_POLICY"}
 
     def send_test_email(self, recipient: Optional[str] = None) -> Dict[str, Any]:
-        nid = f"notif_{uuid.uuid4().hex[:14]}"
-        if recipient:
-            if not self.validate_email_address(recipient):
-                err = f"Invalid email address: {recipient}"
-                self._record_attempt(
-                    nid, "TEST_ALERT", "test_connection_001", str(recipient),
-                    "TEST_ALERT", "VALIDATION_ERROR", error_message=err,
-                    attempt_count=0, failure_category="INVALID_RECIPIENT",
-                )
-                return {"sent": False, "status": "VALIDATION_ERROR", "failure_category": "INVALID_RECIPIENT", "error": err}
-            recipients = [recipient.strip()]
-        else:
-            recipients, invalid = self.parse_recipients()
-            if invalid:
-                err = f"Invalid recipient address(es): {', '.join(invalid)}"
-                return {"sent": False, "status": "VALIDATION_ERROR", "failure_category": "INVALID_RECIPIENT", "error": err}
-            if not recipients:
-                return {"sent": False, "status": "VALIDATION_ERROR", "failure_category": "CONFIG_MISSING", "error": "No valid recipient specified or configured."}
-
-        validation = self.validate_configuration()
-        if not validation["valid"]:
-            err = "; ".join(validation["errors"])
-            self._record_attempt(
-                nid, "TEST_ALERT", "test_connection_001", ", ".join(recipients),
-                "TEST_ALERT", "FAILED", error_message=err,
-                attempt_count=0, failure_category="CONFIG_MISSING",
-            )
-            return {"sent": False, "status": "FAILED", "failure_category": "CONFIG_MISSING", "error": err}
-
-        subject, plain_body, html_body = self.build_alert_template(
-            event_type="TEST_ALERT",
-            request_id="test_connection_001",
-            risk_score=0.0,
-            policy_decision="INFO",
-            prompt_preview="Administrative SMTP alert verification test.",
-            triggered_rules=[],
-            category="SYSTEM_VERIFICATION",
-            reason="Administrator triggered live SMTP delivery test from Gateway Settings.",
-        )
-        res = self._execute_send(nid, "TEST_ALERT", "test_connection_001", recipients, subject, plain_body, html_body)
-        if res.get("sent"):
-            res["message"] = f"Test notification email delivered to {', '.join(recipients)}."
-        return res
+        """Outgoing SMTP test emails are disabled by policy."""
+        return {
+            "sent": False,
+            "smtp_disabled": True,
+            "status": "DISABLED_BY_POLICY",
+            "failure_category": "SMTP_DISABLED_BY_POLICY",
+            "error": "Outgoing SMTP email sending and notifications are disabled.",
+        }

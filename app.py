@@ -15,6 +15,7 @@ from core.gemini_service import GeminiService
 from core.oracle_db import OracleDatabaseManager
 from core.file_analyzer import FileAnalyzer
 from core.email_service import EmailNotificationService
+from core.email_analyzer import EmailContentSecurityAnalyzer
 from core.output_guard import OutputSecurityAnalyzer
 from core.execution_events import ExecutionEventBroker
 from core.historical_reevaluator import HistoricalReevaluator
@@ -107,6 +108,8 @@ def create_app():
                     app.config[k] = str(v).lower() in ("true", "1", "yes")
                 elif k in str_keys:
                     app.config[k] = str(v)
+            # Outgoing SMTP email sending is disabled by gateway policy
+            app.config["NOTIFICATIONS_ENABLED"] = False
 
         except Exception as e:
             logger.warning(
@@ -172,6 +175,11 @@ def create_app():
         oracle_db=oracle_db,
         config_getter=lambda: app.config,
     )
+    email_analyzer = EmailContentSecurityAnalyzer(
+        policy_engine=policy_engine,
+        preprocessor=preprocessor,
+        detection_engine=detection_engine,
+    )
     output_guard = OutputSecurityAnalyzer(
         secret_values_getter=lambda: {
             "GEMINI_API_KEY": app.config.get("GEMINI_API_KEY", ""),
@@ -213,6 +221,7 @@ def create_app():
     app.policy_engine = policy_engine
     app.file_analyzer = file_analyzer
     app.email_service = email_service
+    app.email_analyzer = email_analyzer
     app.output_guard = output_guard
     app.conversation_guard = conversation_guard
     app.event_broker = event_broker

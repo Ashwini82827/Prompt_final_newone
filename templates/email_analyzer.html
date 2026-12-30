@@ -1,0 +1,254 @@
+{% extends "base.html" %}
+{% block title %}Email Content Security Analysis — Prompt Injection Security Gateway{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+    <div>
+        <h3 class="mb-1 text-info fw-bold">
+            <i class="bi bi-envelope-exclamation-fill me-2"></i>Email Content Security Analysis
+        </h3>
+        <p class="text-secondary small mb-0">
+            Inspect received email content independently for spam, phishing, sender impersonation, suspicious URLs,
+            hidden encodings, and prompt-injection payloads.
+        </p>
+    </div>
+    <span class="badge bg-info text-dark px-3 py-2">
+        <i class="bi bi-shield-lock me-1"></i> PASSIVE ANALYSIS ONLY &middot; NO OUTGOING SMTP
+    </span>
+</div>
+
+<div class="alert alert-dark border border-info border-opacity-50 text-light small py-2 mb-4" role="alert">
+    <i class="bi bi-info-circle-fill text-info me-2"></i>
+    <strong>Security Scope Notice:</strong> This module analyzes submitted email text passively.
+    It does <strong>not</strong> send outgoing emails, open suspicious URLs, or execute attachments.
+    Classification is <strong>content-based only</strong> &mdash; entering a sender email address here does
+    not verify SMTP headers, SPF, DKIM, or DMARC identity.
+</div>
+
+<div class="row g-4 mb-4">
+    <!-- Left Column: Independent Email Submission Form -->
+    <div class="col-lg-5">
+        <div class="cyber-card h-100">
+            <div class="cyber-card-header d-flex justify-content-between align-items-center">
+                <span><i class="bi bi-envelope-plus text-info me-2"></i>Submit Received Email for Inspection</span>
+                <button type="button" class="btn btn-outline-secondary btn-sm py-0" id="clearEmailFormBtn">
+                    Clear
+                </button>
+            </div>
+            <div class="card-body p-3">
+                <form id="emailAnalysisForm" novalidate>
+                    <div class="mb-3">
+                        <label class="form-label small text-secondary fw-semibold mb-1" for="emailSenderInput">
+                            Sender Email Address <span class="text-danger">*</span>
+                        </label>
+                        <input
+                            type="text"
+                            id="emailSenderInput"
+                            class="form-control form-control-sm"
+                            placeholder="e.g. billing@vendor-example.com or Support <alert@domain.com>"
+                            required
+                        >
+                    </div>
+
+                    <div class="mb-3">
+                        <label class="form-label small text-secondary fw-semibold mb-1" for="emailRecipientInput">
+                            Recipient Email Address <span class="text-secondary fw-normal">(Optional)</span>
+                        </label>
+                        <input
+                            type="email"
+                            id="emailRecipientInput"
+                            class="form-control form-control-sm"
+                            placeholder="e.g. recipient@company.com"
+                        >
+                    </div>
+
+                    <div class="mb-3">
+                        <label class="form-label small text-secondary fw-semibold mb-1" for="emailSubjectInput">
+                            Email Subject <span class="text-danger">*</span>
+                        </label>
+                        <input
+                            type="text"
+                            id="emailSubjectInput"
+                            class="form-control form-control-sm"
+                            placeholder="Enter received email subject line"
+                            required
+                        >
+                    </div>
+
+                    <div class="mb-3">
+                        <label class="form-label small text-secondary fw-semibold mb-1" for="emailBodyInput">
+                            Received Email Body <span class="text-danger">*</span>
+                        </label>
+                        <textarea
+                            id="emailBodyInput"
+                            class="form-control form-control-sm font-monospace"
+                            rows="8"
+                            placeholder="Paste the received email body (plain text or raw HTML snippet) here..."
+                            required
+                        ></textarea>
+                    </div>
+
+                    <div class="form-check form-switch mb-3">
+                        <input class="form-check-input" type="checkbox" id="emailSummarizeGeminiCheck">
+                        <label class="form-check-label small text-light" for="emailSummarizeGeminiCheck">
+                            Generate isolated Gemini summary <span class="text-secondary">(only permitted if classified SAFE)</span>
+                        </label>
+                    </div>
+
+                    <button type="submit" class="btn btn-info w-100 fw-semibold" id="analyzeEmailBtn">
+                        <span class="spinner-border spinner-border-sm me-2 d-none" id="analyzeEmailSpinner"></span>
+                        <i class="bi bi-shield-check me-1"></i> Analyze Email Content
+                    </button>
+                </form>
+                <div id="emailFormErrorBox" class="alert alert-danger mt-3 py-2 small d-none"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Right Column: Live Verification Result Panel -->
+    <div class="col-lg-7">
+        <div class="cyber-card h-100">
+            <div class="cyber-card-header d-flex justify-content-between align-items-center">
+                <span><i class="bi bi-activity text-warning me-2"></i>Email Security Inspection Result</span>
+                <span class="font-monospace small text-secondary" id="resultAnalysisId">Awaiting submission</span>
+            </div>
+            <div class="card-body p-3">
+                <div id="emailResultPlaceholder" class="text-center text-secondary py-5">
+                    <i class="bi bi-envelope-check fs-1 d-block mb-2 text-info opacity-50"></i>
+                    Submit any received email on the left to run multi-layer spam, phishing, URL,
+                    impersonation, encoding, and prompt-injection analysis.
+                </div>
+
+                <div id="emailResultPanel" class="d-none">
+                    <!-- Top Summary Badges -->
+                    <div class="row g-2 mb-3">
+                        <div class="col-md-4">
+                            <div class="p-2 rounded bg-dark border border-secondary border-opacity-50 h-100">
+                                <div class="small text-secondary mb-1">Classification</div>
+                                <span class="badge fs-6" id="resClassificationBadge">-</span>
+                            </div>
+                        </div>
+                        <div class="col-md-4">
+                            <div class="p-2 rounded bg-dark border border-secondary border-opacity-50 h-100">
+                                <div class="small text-secondary mb-1">Risk Score / Level</div>
+                                <div class="fw-bold fs-5" id="resRiskScoreText">0 / 100</div>
+                            </div>
+                        </div>
+                        <div class="col-md-4">
+                            <div class="p-2 rounded bg-dark border border-secondary border-opacity-50 h-100">
+                                <div class="small text-secondary mb-1">Gateway Injection Check</div>
+                                <span class="badge" id="resGatewayDecisionBadge">-</span>
+                                <div class="small text-secondary mt-1" id="resPromptInjectionFlag">-</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Sender Authentication Disclaimer -->
+                    <div class="p-2 rounded bg-warning bg-opacity-10 border border-warning border-opacity-50 text-warning small mb-3">
+                        <i class="bi bi-shield-exclamation me-1"></i>
+                        <span id="resAuthDisclaimer"></span>
+                    </div>
+
+                    <!-- Gemini Isolation / Blocking Status -->
+                    <div class="p-2 rounded bg-dark border border-secondary border-opacity-50 small mb-3">
+                        <div class="fw-semibold text-info mb-1">
+                            <i class="bi bi-cpu me-1"></i>Gemini AI Boundary Status
+                        </div>
+                        <div id="resGeminiStatusText" class="text-light">-</div>
+                        <div id="resGeminiSummaryBox" class="mt-2 p-2 rounded bg-black bg-opacity-50 text-light d-none"></div>
+                    </div>
+
+                    <!-- Detection Reasons -->
+                    <div class="mb-3">
+                        <h6 class="small text-info fw-semibold mb-2">
+                            <i class="bi bi-list-check me-1"></i>Detection Reasons &amp; Findings
+                        </h6>
+                        <ul class="list-group list-group-flush small" id="resReasonsList"></ul>
+                    </div>
+
+                    <!-- Passive Extracted URLs (Non-Clickable) -->
+                    <div class="mb-3">
+                        <h6 class="small text-info fw-semibold mb-2">
+                            <i class="bi bi-link-45deg me-1"></i>Extracted URLs <span class="text-secondary fw-normal">(Passive Inspection Only &mdash; Never Opened)</span>
+                        </h6>
+                        <div class="table-responsive">
+                            <table class="table table-cyber table-sm align-middle mb-0 small">
+                                <thead>
+                                    <tr>
+                                        <th>URL (Text Only)</th>
+                                        <th>Domain</th>
+                                        <th>Status</th>
+                                        <th>Findings</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="resUrlsTableBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <!-- Hidden / Encoded & Triggered Rules -->
+                    <div class="row g-2 small">
+                        <div class="col-md-6">
+                            <div class="p-2 rounded bg-dark border border-secondary border-opacity-50 h-100">
+                                <div class="text-secondary fw-semibold mb-1">Hidden / Encoded Checks</div>
+                                <div id="resHiddenFindings" class="text-light">None</div>
+                            </div>
+                        </div>
+                        <div class="col-md-6">
+                            <div class="p-2 rounded bg-dark border border-secondary border-opacity-50 h-100">
+                                <div class="text-secondary fw-semibold mb-1">Triggered Gateway Rules</div>
+                                <div id="resTriggeredRules" class="text-light font-monospace">None</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Persisted Oracle Email Analysis History -->
+<div class="cyber-card">
+    <div class="cyber-card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <span><i class="bi bi-database-check text-info me-2"></i>Email Analysis History (Oracle Database)</span>
+        <div class="d-flex gap-2 flex-wrap align-items-center">
+            <select id="emailHistoryFilter" class="form-select form-select-sm" style="width: 150px;">
+                <option value="">All Classes</option>
+                <option value="SAFE">SAFE</option>
+                <option value="SUSPICIOUS">SUSPICIOUS</option>
+                <option value="SPAM">SPAM</option>
+                <option value="PHISHING">PHISHING</option>
+            </select>
+            <input type="text" id="emailHistorySearch" class="form-control form-control-sm" style="width: 210px;" placeholder="Search sender or subject...">
+            <button type="button" class="btn btn-outline-info btn-sm" id="refreshEmailHistoryBtn">
+                <i class="bi bi-arrow-clockwise me-1"></i>Refresh
+            </button>
+        </div>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-cyber align-middle mb-0 small">
+            <thead>
+                <tr>
+                    <th>Analyzed At</th>
+                    <th>Sender</th>
+                    <th>Subject</th>
+                    <th>Classification</th>
+                    <th>Risk Score</th>
+                    <th>Injection</th>
+                    <th>Gemini</th>
+                    <th>Top Reason</th>
+                </tr>
+            </thead>
+            <tbody id="emailHistoryBody">
+                <tr>
+                    <td colspan="8" class="text-center text-secondary py-4">Loading analyzed email history...</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="{{ url_for('static', filename='js/email_analyzer.js') }}"></script>
+{% endblock %}

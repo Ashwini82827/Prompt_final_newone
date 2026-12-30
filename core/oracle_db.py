@@ -549,6 +549,33 @@ class OracleDatabaseManager:
                     DECISION VARCHAR2(20) NOT NULL,
                     FINDINGS CLOB
                 )
+            """,
+
+            "EMAIL_SECURITY_ANALYSES": """
+                CREATE TABLE EMAIL_SECURITY_ANALYSES (
+                    ANALYSIS_ID VARCHAR2(64) PRIMARY KEY,
+                    ANALYZED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                    SENDER_EMAIL VARCHAR2(320) NOT NULL,
+                    SENDER_DOMAIN VARCHAR2(200) NOT NULL,
+                    RECIPIENT_EMAIL VARCHAR2(320),
+                    SUBJECT VARCHAR2(500) NOT NULL,
+                    BODY_PREVIEW VARCHAR2(500),
+                    CLASSIFICATION VARCHAR2(20) NOT NULL,
+                    RISK_SCORE NUMBER(5,2) DEFAULT 0 NOT NULL,
+                    RISK_LEVEL VARCHAR2(20) NOT NULL,
+                    GATEWAY_DECISION VARCHAR2(20) NOT NULL,
+                    PROMPT_INJECTION_DETECTED NUMBER(1) DEFAULT 0 NOT NULL,
+                    IS_SAFE_FOR_AI NUMBER(1) DEFAULT 0 NOT NULL,
+                    GEMINI_CALLED NUMBER(1) DEFAULT 0 NOT NULL,
+                    GEMINI_SUMMARY CLOB,
+                    OUTPUT_DECISION VARCHAR2(30) DEFAULT 'NOT_APPLICABLE',
+                    EXTRACTED_URLS_JSON CLOB,
+                    DETECTION_REASONS_JSON CLOB,
+                    TRIGGERED_RULES_JSON CLOB,
+                    HIDDEN_FINDINGS_JSON CLOB,
+                    SENDER_AUTH_NOTE VARCHAR2(500),
+                    SESSION_REF VARCHAR2(64)
+                )
             """
         }
 
@@ -2017,6 +2044,68 @@ class OracleDatabaseManager:
                         }
                         for r in cursor.fetchall()
                     ]
+
+                    stats["email_analysis_summary"] = {
+                        "total": 0,
+                        "SAFE": 0,
+                        "SUSPICIOUS": 0,
+                        "SPAM": 0,
+                        "PHISHING": 0,
+                        "prompt_injection_count": 0,
+                        "recent_emails": [],
+                    }
+                    try:
+                        cursor.execute("""
+                            SELECT
+                                COUNT(*),
+                                SUM(CASE WHEN CLASSIFICATION = 'SAFE' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN CLASSIFICATION = 'SUSPICIOUS' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN CLASSIFICATION = 'SPAM' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN CLASSIFICATION = 'PHISHING' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN PROMPT_INJECTION_DETECTED = 1 THEN 1 ELSE 0 END)
+                            FROM EMAIL_SECURITY_ANALYSES
+                        """)
+                        erow = cursor.fetchone()
+                        if erow:
+                            stats["email_analysis_summary"].update({
+                                "total": int(erow[0] or 0),
+                                "SAFE": int(erow[1] or 0),
+                                "SUSPICIOUS": int(erow[2] or 0),
+                                "SPAM": int(erow[3] or 0),
+                                "PHISHING": int(erow[4] or 0),
+                                "prompt_injection_count": int(erow[5] or 0),
+                            })
+                        cursor.execute("""
+                            SELECT ANALYSIS_ID, A_TIME, SENDER_EMAIL, SUBJECT, CLASSIFICATION,
+                                   RISK_SCORE, RISK_LEVEL, GATEWAY_DECISION, PROMPT_INJECTION_DETECTED, GEMINI_CALLED
+                            FROM (
+                                SELECT ANALYSIS_ID,
+                                       TO_CHAR(ANALYZED_AT, 'YYYY-MM-DD HH24:MI:SS') AS A_TIME,
+                                       SENDER_EMAIL, SUBJECT, CLASSIFICATION,
+                                       RISK_SCORE, RISK_LEVEL, GATEWAY_DECISION,
+                                       PROMPT_INJECTION_DETECTED, GEMINI_CALLED
+                                FROM EMAIL_SECURITY_ANALYSES
+                                ORDER BY ANALYZED_AT DESC
+                            )
+                            WHERE ROWNUM <= 6
+                        """)
+                        stats["email_analysis_summary"]["recent_emails"] = [
+                            {
+                                "analysis_id": str(r[0]),
+                                "analyzed_at": str(r[1] or ""),
+                                "sender_email": str(r[2] or ""),
+                                "subject": str(r[3] or ""),
+                                "classification": str(r[4] or ""),
+                                "risk_score": float(r[5] or 0),
+                                "risk_level": str(r[6] or ""),
+                                "gateway_decision": str(r[7] or ""),
+                                "prompt_injection_detected": bool(r[8]),
+                                "gemini_called": bool(r[9]),
+                            }
+                            for r in cursor.fetchall()
+                        ]
+                    except Exception:
+                        pass
 
             return stats
 
@@ -4951,3 +5040,176 @@ class OracleDatabaseManager:
         except Exception as e:
             logger.error("Failed to fetch deduplication records: %s", e)
             return {"records": [], "total_records": 0, "page": page, "per_page": per_page, "total_pages": 1, "error": str(e)}
+
+    # ========================================================
+    # EMAIL CONTENT SECURITY ANALYSES
+    # ========================================================
+
+    def save_email_analysis(
+        self,
+        analysis_record: Dict[str, Any],
+        gemini_called: bool = False,
+        gemini_summary: Optional[str] = None,
+        output_decision: str = "NOT_APPLICABLE",
+        session_ref: Optional[str] = None,
+    ) -> bool:
+        """Persist passive received-email content analysis record in Oracle EMAIL_SECURITY_ANALYSES."""
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        INSERT INTO EMAIL_SECURITY_ANALYSES (
+                            ANALYSIS_ID, SENDER_EMAIL, SENDER_DOMAIN, RECIPIENT_EMAIL,
+                            SUBJECT, BODY_PREVIEW, CLASSIFICATION, RISK_SCORE, RISK_LEVEL,
+                            GATEWAY_DECISION, PROMPT_INJECTION_DETECTED, IS_SAFE_FOR_AI,
+                            GEMINI_CALLED, GEMINI_SUMMARY, OUTPUT_DECISION,
+                            EXTRACTED_URLS_JSON, DETECTION_REASONS_JSON,
+                            TRIGGERED_RULES_JSON, HIDDEN_FINDINGS_JSON,
+                            SENDER_AUTH_NOTE, SESSION_REF
+                        ) VALUES (
+                            :aid, :sender, :sdom, :recp,
+                            :subj, :bprev, :cls, :rscore, :rlevel,
+                            :gdec, :pinj, :safe_ai,
+                            :gcalled, :gsumm, :odec,
+                            :urls_j, :reasons_j,
+                            :rules_j, :hidden_j,
+                            :auth_note, :sref
+                        )
+                    """, {
+                        "aid": str(analysis_record.get("analysis_id", ""))[:64],
+                        "sender": str(analysis_record.get("sender_email", ""))[:320],
+                        "sdom": str(analysis_record.get("sender_domain", ""))[:200],
+                        "recp": (str(analysis_record.get("recipient_email", ""))[:320] or None),
+                        "subj": str(analysis_record.get("subject", ""))[:500],
+                        "bprev": str(analysis_record.get("body_preview", ""))[:500],
+                        "cls": str(analysis_record.get("classification", "SUSPICIOUS"))[:20],
+                        "rscore": float(analysis_record.get("risk_score", 0.0)),
+                        "rlevel": str(analysis_record.get("risk_level", "LOW"))[:20],
+                        "gdec": str(analysis_record.get("gateway_decision", "FLAG"))[:20],
+                        "pinj": 1 if analysis_record.get("prompt_injection_detected") else 0,
+                        "safe_ai": 1 if analysis_record.get("is_safe_for_ai") else 0,
+                        "gcalled": 1 if gemini_called else 0,
+                        "gsumm": gemini_summary,
+                        "odec": str(output_decision or "NOT_APPLICABLE")[:30],
+                        "urls_j": json.dumps(analysis_record.get("extracted_urls", [])),
+                        "reasons_j": json.dumps(analysis_record.get("detection_reasons", [])),
+                        "rules_j": json.dumps(analysis_record.get("triggered_rules", [])),
+                        "hidden_j": json.dumps(analysis_record.get("hidden_content_findings", [])),
+                        "auth_note": str(analysis_record.get("sender_authentication_note", ""))[:500],
+                        "sref": (str(session_ref)[:64] if session_ref else None),
+                    })
+                conn.commit()
+            return True
+        except Exception as e:
+            logger.warning("Failed to persist email analysis in Oracle: %s", e)
+            return False
+
+    def get_email_analyses(
+        self,
+        limit: int = 50,
+        classification: Optional[str] = None,
+        search_query: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve stored email content security analyses from Oracle."""
+        limit = max(1, min(int(limit or 50), 200))
+        clauses = ["1=1"]
+        params: Dict[str, Any] = {"lim": limit}
+        if classification and str(classification).upper() in ("SAFE", "SUSPICIOUS", "SPAM", "PHISHING"):
+            clauses.append("CLASSIFICATION = :cls")
+            params["cls"] = str(classification).upper()
+        if search_query and str(search_query).strip():
+            clauses.append("(LOWER(SENDER_EMAIL) LIKE :sq OR LOWER(SUBJECT) LIKE :sq)")
+            params["sq"] = f"%{str(search_query).strip().lower()}%"
+        where_sql = " AND ".join(clauses)
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(f"""
+                        SELECT ANALYSIS_ID, A_TIME, SENDER_EMAIL, SENDER_DOMAIN, RECIPIENT_EMAIL,
+                               SUBJECT, BODY_PREVIEW, CLASSIFICATION, RISK_SCORE, RISK_LEVEL,
+                               GATEWAY_DECISION, PROMPT_INJECTION_DETECTED, IS_SAFE_FOR_AI,
+                               GEMINI_CALLED, GEMINI_SUMMARY, OUTPUT_DECISION,
+                               EXTRACTED_URLS_JSON, DETECTION_REASONS_JSON,
+                               TRIGGERED_RULES_JSON, HIDDEN_FINDINGS_JSON, SENDER_AUTH_NOTE
+                        FROM (
+                            SELECT ANALYSIS_ID,
+                                   TO_CHAR(ANALYZED_AT, 'YYYY-MM-DD HH24:MI:SS') AS A_TIME,
+                                   SENDER_EMAIL, SENDER_DOMAIN, RECIPIENT_EMAIL,
+                                   SUBJECT, BODY_PREVIEW, CLASSIFICATION, RISK_SCORE, RISK_LEVEL,
+                                   GATEWAY_DECISION, PROMPT_INJECTION_DETECTED, IS_SAFE_FOR_AI,
+                                   GEMINI_CALLED, GEMINI_SUMMARY, OUTPUT_DECISION,
+                                   EXTRACTED_URLS_JSON, DETECTION_REASONS_JSON,
+                                   TRIGGERED_RULES_JSON, HIDDEN_FINDINGS_JSON, SENDER_AUTH_NOTE
+                            FROM EMAIL_SECURITY_ANALYSES
+                            WHERE {where_sql}
+                            ORDER BY ANALYZED_AT DESC
+                        )
+                        WHERE ROWNUM <= :lim
+                    """, params)
+                    results = []
+                    for r in cursor.fetchall():
+                        results.append(self._row_to_email_analysis_dict(r))
+                    return results
+        except Exception as e:
+            logger.debug("Could not query EMAIL_SECURITY_ANALYSES: %s", e)
+            return []
+
+    def get_email_analysis_by_id(self, analysis_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a single email content security analysis record by ID."""
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        SELECT ANALYSIS_ID,
+                               TO_CHAR(ANALYZED_AT, 'YYYY-MM-DD HH24:MI:SS'),
+                               SENDER_EMAIL, SENDER_DOMAIN, RECIPIENT_EMAIL,
+                               SUBJECT, BODY_PREVIEW, CLASSIFICATION, RISK_SCORE, RISK_LEVEL,
+                               GATEWAY_DECISION, PROMPT_INJECTION_DETECTED, IS_SAFE_FOR_AI,
+                               GEMINI_CALLED, GEMINI_SUMMARY, OUTPUT_DECISION,
+                               EXTRACTED_URLS_JSON, DETECTION_REASONS_JSON,
+                               TRIGGERED_RULES_JSON, HIDDEN_FINDINGS_JSON, SENDER_AUTH_NOTE
+                        FROM EMAIL_SECURITY_ANALYSES
+                        WHERE ANALYSIS_ID = :aid
+                    """, {"aid": str(analysis_id or "").strip()})
+                    row = cursor.fetchone()
+                    return self._row_to_email_analysis_dict(row) if row else None
+        except Exception as e:
+            logger.debug("Could not look up EMAIL_SECURITY_ANALYSES %s: %s", analysis_id, e)
+            return None
+
+    @staticmethod
+    def _row_to_email_analysis_dict(r: Any) -> Dict[str, Any]:
+        def _parse_json_list(val: Any) -> List[Any]:
+            raw = val.read() if hasattr(val, "read") else val
+            if not raw:
+                return []
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, list) else []
+            except Exception:
+                return []
+
+        gem_summ = r[14].read() if hasattr(r[14], "read") else r[14]
+        return {
+            "analysis_id": str(r[0]),
+            "analyzed_at": str(r[1] or ""),
+            "sender_email": str(r[2] or ""),
+            "sender_domain": str(r[3] or ""),
+            "recipient_email": str(r[4] or ""),
+            "subject": str(r[5] or ""),
+            "body_preview": str(r[6] or ""),
+            "classification": str(r[7] or ""),
+            "risk_score": float(r[8] or 0.0),
+            "risk_level": str(r[9] or ""),
+            "gateway_decision": str(r[10] or ""),
+            "prompt_injection_detected": bool(r[11]),
+            "is_safe_for_ai": bool(r[12]),
+            "gemini_called": bool(r[13]),
+            "gemini_summary": str(gem_summ) if gem_summ is not None else None,
+            "output_decision": str(r[15] or "NOT_APPLICABLE"),
+            "extracted_urls": _parse_json_list(r[16]),
+            "detection_reasons": _parse_json_list(r[17]),
+            "triggered_rules": _parse_json_list(r[18]),
+            "hidden_content_findings": _parse_json_list(r[19]),
+            "sender_authentication_note": str(r[20] or ""),
+        }

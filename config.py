@@ -103,12 +103,8 @@ class Config:
         "OUTPUT_CUSTOM_SECRET_PATTERNS", ""
     ).strip()
 
-    # SMTP Email & Security Notifications (supports both SMTP_ENABLED / NOTIFICATIONS_ENABLED, SMTP_SENDER / SMTP_FROM_EMAIL, ADMIN_EMAIL / ALERT_RECIPIENTS)
-    NOTIFICATIONS_ENABLED = (
-        os.getenv("SMTP_ENABLED")
-        or os.getenv("NOTIFICATIONS_ENABLED")
-        or "false"
-    ).strip().lower() in ("true", "1", "yes")
+    # Outgoing SMTP Email Sending Disabled (Email Content Security Analysis mode only)
+    NOTIFICATIONS_ENABLED = False
 
     SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
     SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
