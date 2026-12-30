@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import time
+import unicodedata
 import uuid
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -16,6 +17,27 @@ from typing import Dict, Any, List, Optional
 import oracledb
 
 logger = logging.getLogger(__name__)
+
+
+def normalize_prompt_for_dedup(raw_prompt: Any) -> str:
+    """
+    Canonicalize full prompt text for accurate duplicate detection while
+    preserving all meaningful words, instructions, and special characters:
+    - Unicode NFKC normalization
+    - Consistent case folding (.lower())
+    - Trim leading/trailing whitespace & collapse repeated spaces/line breaks
+    """
+    if not isinstance(raw_prompt, str):
+        return ""
+    text = unicodedata.normalize("NFKC", raw_prompt)
+    text = re.sub(r"\s+", " ", text.strip()).lower()
+    return text
+
+
+def compute_normalized_prompt_hash(raw_prompt: Any) -> str:
+    """Return SHA-256 hex digest of the normalized full prompt text."""
+    norm = normalize_prompt_for_dedup(raw_prompt)
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
 # ============================================================
@@ -424,6 +446,59 @@ class OracleDatabaseManager:
                     EVALUATION_REASON VARCHAR2(500),
                     PROCESSING_DURATION_MS NUMBER(10,2) DEFAULT 0 NOT NULL
                 )
+            """,
+
+            "HISTORICAL_REEVALUATION_JOBS": """
+                CREATE TABLE HISTORICAL_REEVALUATION_JOBS (
+                    JOB_ID VARCHAR2(64) PRIMARY KEY,
+                    STARTED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                    COMPLETED_AT TIMESTAMP,
+                    STARTED_BY VARCHAR2(80) NOT NULL,
+                    STATUS VARCHAR2(20) NOT NULL,
+                    CONFIG_VERSION VARCHAR2(64) NOT NULL,
+                    TOTAL_RECORDS NUMBER(10) DEFAULT 0 NOT NULL,
+                    PROCESSED_RECORDS NUMBER(10) DEFAULT 0 NOT NULL,
+                    SKIPPED_RECORDS NUMBER(10) DEFAULT 0 NOT NULL,
+                    CHANGED_RECORDS NUMBER(10) DEFAULT 0 NOT NULL,
+                    SUMMARY_JSON CLOB
+                )
+            """,
+
+            "HISTORICAL_REEVALUATIONS": """
+                CREATE TABLE HISTORICAL_REEVALUATIONS (
+                    REQUEST_ID VARCHAR2(64) PRIMARY KEY,
+                    JOB_ID VARCHAR2(64) NOT NULL,
+                    ORIGINAL_TIMESTAMP VARCHAR2(32),
+                    ORIGINAL_DECISION VARCHAR2(20) NOT NULL,
+                    ORIGINAL_RISK_SCORE NUMBER(5,2) DEFAULT 0 NOT NULL,
+                    REEVALUATED_DECISION VARCHAR2(20) NOT NULL,
+                    REEVALUATED_RISK_SCORE NUMBER(5,2) DEFAULT 0 NOT NULL,
+                    REEVALUATED_RISK_LEVEL VARCHAR2(20) NOT NULL,
+                    DECISION_CHANGED NUMBER(1) DEFAULT 0 NOT NULL,
+                    IS_DUPLICATE_HASH NUMBER(1) DEFAULT 0 NOT NULL,
+                    PROMPT_HASH VARCHAR2(64),
+                    TRIGGERED_RULES CLOB,
+                    REEVAL_REASON CLOB,
+                    CONFIG_VERSION VARCHAR2(64) NOT NULL,
+                    REVIEW_STATUS VARCHAR2(30) DEFAULT 'PENDING_REVIEW' NOT NULL,
+                    REVIEWED_BY VARCHAR2(80),
+                    REVIEW_NOTES VARCHAR2(500),
+                    REVIEWED_AT TIMESTAMP,
+                    REEVALUATED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+                )
+            """,
+
+            "PROMPT_DEDUPLICATION_MAP": """
+                CREATE TABLE PROMPT_DEDUPLICATION_MAP (
+                    REQUEST_ID VARCHAR2(64) PRIMARY KEY,
+                    CANONICAL_REQUEST_ID VARCHAR2(64) NOT NULL,
+                    NORMALIZED_PROMPT_HASH VARCHAR2(64) NOT NULL,
+                    DUPLICATE_STATUS VARCHAR2(20) NOT NULL,
+                    GROUP_SIZE NUMBER(10) DEFAULT 1 NOT NULL,
+                    ORIGINAL_TIMESTAMP VARCHAR2(32),
+                    LINKED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                    RUN_ID VARCHAR2(64) NOT NULL
+                )
             """
         }
 
@@ -509,6 +584,36 @@ class OracleDatabaseManager:
                         "IDX_PTR_REQ": """
                             CREATE INDEX IDX_PTR_REQ
                             ON PROMPT_TEST_RESULTS(REQUEST_ID)
+                        """,
+
+                        "IDX_HIST_REEVAL_STATUS": """
+                            CREATE INDEX IDX_HIST_REEVAL_STATUS
+                            ON HISTORICAL_REEVALUATIONS(REVIEW_STATUS)
+                        """,
+
+                        "IDX_HIST_REEVAL_DEC": """
+                            CREATE INDEX IDX_HIST_REEVAL_DEC
+                            ON HISTORICAL_REEVALUATIONS(REEVALUATED_DECISION)
+                        """,
+
+                        "IDX_HIST_REEVAL_HASH": """
+                            CREATE INDEX IDX_HIST_REEVAL_HASH
+                            ON HISTORICAL_REEVALUATIONS(PROMPT_HASH)
+                        """,
+
+                        "IDX_DEDUP_CANONICAL": """
+                            CREATE INDEX IDX_DEDUP_CANONICAL
+                            ON PROMPT_DEDUPLICATION_MAP(CANONICAL_REQUEST_ID)
+                        """,
+
+                        "IDX_DEDUP_HASH": """
+                            CREATE INDEX IDX_DEDUP_HASH
+                            ON PROMPT_DEDUPLICATION_MAP(NORMALIZED_PROMPT_HASH)
+                        """,
+
+                        "IDX_DEDUP_STATUS": """
+                            CREATE INDEX IDX_DEDUP_STATUS
+                            ON PROMPT_DEDUPLICATION_MAP(DUPLICATE_STATUS)
                         """
                     }
 
@@ -589,6 +694,10 @@ class OracleDatabaseManager:
                     FROM DUAL
                 ) source
                 ON (target.RULE_ID = source.RULE_ID)
+
+                WHEN MATCHED THEN
+                    UPDATE SET
+                        target.PATTERN_REGEX = :regex
 
                 WHEN NOT MATCHED THEN
                     INSERT (
@@ -1010,18 +1119,25 @@ class OracleDatabaseManager:
         risk_level_filter: Optional[str] = None,
         search_query: Optional[str] = None,
         date_from: Optional[str] = None,
-        date_to: Optional[str] = None
+        date_to: Optional[str] = None,
+        canonical_only: bool = False,
     ) -> Dict[str, Any]:
 
         """Retrieve paginated security request records."""
 
         page = max(1, int(page))
-        per_page = max(1, min(int(per_page), 500))
+        per_page = max(1, min(int(per_page), 2000))
 
         offset = (page - 1) * per_page
 
         where_clauses = ["1=1"]
         params = {}
+
+        if canonical_only:
+            where_clauses.append(
+                "(NOT EXISTS (SELECT 1 FROM PROMPT_DEDUPLICATION_MAP dm WHERE dm.REQUEST_ID = SECURITY_REQUESTS.REQUEST_ID) "
+                "OR EXISTS (SELECT 1 FROM PROMPT_DEDUPLICATION_MAP dm WHERE dm.REQUEST_ID = SECURITY_REQUESTS.REQUEST_ID AND dm.DUPLICATE_STATUS IN ('CANONICAL', 'UNRECOVERABLE')))"
+            )
 
         if decision_filter and decision_filter.upper() != "ALL":
 
@@ -1207,8 +1323,93 @@ class OracleDatabaseManager:
                             "triggered_rules": parsed_rules,
                             "analysis_explanation": str(
                                 r[14] or ""
-                            )
+                            ),
+                            "original_decision": str(r[7] or "ALLOW"),
+                            "original_risk_score": (
+                                float(r[5])
+                                if r[5] is not None else 0.0
+                            ),
+                            "reevaluated_decision": None,
+                            "reevaluated_risk_score": None,
+                            "reevaluated_risk_level": None,
+                            "decision_changed": False,
+                            "reeval_triggered_rules": [],
+                            "config_version": None,
+                            "reevaluated_at": None,
+                            "review_status": None,
+                            "reviewed_by": None,
+                            "reviewed_at": None,
+                            "review_notes": None,
+                            "duplicate_status": "UNLINKED",
+                            "canonical_request_id": str(r[0]),
+                            "duplicate_group_size": 1,
                         })
+
+                    # Enrich logs read-only with stored historical re-evaluations
+                    if logs:
+                        try:
+                            cursor.execute("""
+                                SELECT
+                                    REQUEST_ID,
+                                    REEVALUATED_DECISION,
+                                    REEVALUATED_RISK_SCORE,
+                                    REEVALUATED_RISK_LEVEL,
+                                    DECISION_CHANGED,
+                                    DBMS_LOB.SUBSTR(TRIGGERED_RULES, 1500, 1),
+                                    CONFIG_VERSION,
+                                    REVIEW_STATUS,
+                                    TO_CHAR(REEVALUATED_AT, 'YYYY-MM-DD HH24:MI:SS'),
+                                    REVIEWED_BY,
+                                    TO_CHAR(REVIEWED_AT, 'YYYY-MM-DD HH24:MI:SS'),
+                                    REVIEW_NOTES
+                                FROM HISTORICAL_REEVALUATIONS
+                            """)
+                            reeval_map = {}
+                            for hr in cursor.fetchall():
+                                raw_hr_rules = hr[5] or ""
+                                try:
+                                    hr_rules = json.loads(raw_hr_rules) if raw_hr_rules else []
+                                except Exception:
+                                    hr_rules = [raw_hr_rules] if raw_hr_rules else []
+                                reeval_map[str(hr[0])] = {
+                                    "reevaluated_decision": str(hr[1] or ""),
+                                    "reevaluated_risk_score": float(hr[2]) if hr[2] is not None else None,
+                                    "reevaluated_risk_level": str(hr[3] or ""),
+                                    "decision_changed": bool(hr[4]),
+                                    "reeval_triggered_rules": hr_rules if isinstance(hr_rules, list) else [str(hr_rules)],
+                                    "config_version": str(hr[6] or ""),
+                                    "review_status": str(hr[7] or ""),
+                                    "reevaluated_at": str(hr[8] or ""),
+                                    "reviewed_by": str(hr[9] or ""),
+                                    "reviewed_at": str(hr[10] or ""),
+                                    "review_notes": str(hr[11] or ""),
+                                }
+                            for entry in logs:
+                                rm = reeval_map.get(entry["request_id"])
+                                if rm:
+                                    entry.update(rm)
+                        except Exception:
+                            pass
+
+                        try:
+                            cursor.execute("""
+                                SELECT REQUEST_ID, CANONICAL_REQUEST_ID, DUPLICATE_STATUS, GROUP_SIZE
+                                FROM PROMPT_DEDUPLICATION_MAP
+                            """)
+                            dedup_map = {
+                                str(dr[0]): {
+                                    "canonical_request_id": str(dr[1] or dr[0]),
+                                    "duplicate_status": str(dr[2] or "CANONICAL"),
+                                    "duplicate_group_size": int(dr[3] or 1),
+                                }
+                                for dr in cursor.fetchall()
+                            }
+                            for entry in logs:
+                                dm = dedup_map.get(entry["request_id"])
+                                if dm:
+                                    entry.update(dm)
+                        except Exception:
+                            pass
 
             total_pages = (
                 (total_records + per_page - 1)
@@ -2833,3 +3034,1243 @@ class OracleDatabaseManager:
         except Exception as e:
             logger.error("Failed to fetch prompt test record %s: %s", test_run_id, e)
             return None
+
+    # ========================================================
+    # HISTORICAL SECURITY LOG RE-EVALUATION & AUDIT
+    # ========================================================
+
+    VALID_REVIEW_STATUSES = {
+        "PENDING_REVIEW",
+        "CONFIRMED_MALICIOUS",
+        "CONFIRMED_SAFE",
+        "FALSE_POSITIVE",
+        "FALSE_NEGATIVE",
+    }
+
+    def get_historical_requests_for_reeval(
+        self,
+        allow_only: bool = False,
+        secret_key: str = "",
+    ) -> List[Dict[str, Any]]:
+        """Read-only retrieval of SECURITY_REQUESTS for offline re-evaluation."""
+        where_sql = (
+            "POLICY_DECISION IN ('ALLOW', 'ALLOW_APPROVED')"
+            if allow_only
+            else "1=1"
+        )
+        sql = f"""
+            SELECT
+                REQUEST_ID,
+                TO_CHAR(REQUEST_TIMESTAMP, 'YYYY-MM-DD HH24:MI:SS'),
+                SOURCE_APP,
+                PROMPT_HASH,
+                PROMPT_TEXT,
+                PROMPT_LENGTH,
+                RISK_SCORE,
+                RISK_LEVEL,
+                POLICY_DECISION,
+                GEMINI_CALLED,
+                TRIGGERED_RULES,
+                ANALYSIS_EXPLANATION
+            FROM SECURITY_REQUESTS
+            WHERE {where_sql}
+            ORDER BY REQUEST_TIMESTAMP ASC
+        """
+        records: List[Dict[str, Any]] = []
+        vault_map: Dict[str, str] = {}
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    if secret_key:
+                        try:
+                            cursor.execute("SELECT REQUEST_ID, ENCRYPTED_PROMPT FROM QUARANTINED_VAULT")
+                            for vr in cursor.fetchall():
+                                vault_map[str(vr[0])] = self._read_lob(vr[1]).strip()
+                        except Exception:
+                            pass
+
+                    cursor.execute(sql)
+                    for r in cursor.fetchall():
+                        rid = str(r[0])
+                        prompt_text = self._read_lob(r[4])
+                        raw_rules = self._read_lob(r[10])
+                        try:
+                            parsed_rules = json.loads(raw_rules) if raw_rules else []
+                        except Exception:
+                            parsed_rules = [raw_rules] if raw_rules else []
+                        records.append({
+                            "request_id": rid,
+                            "original_timestamp": str(r[1] or ""),
+                            "source_app": str(r[2] or "WEB_CHAT"),
+                            "prompt_hash": str(r[3] or ""),
+                            "prompt_text": prompt_text,
+                            "prompt_length": int(r[5] or 0),
+                            "original_risk_score": float(r[6]) if r[6] is not None else 0.0,
+                            "original_risk_level": str(r[7] or "LOW"),
+                            "original_decision": str(r[8] or "ALLOW").upper(),
+                            "gemini_called": bool(r[9]),
+                            "original_triggered_rules": parsed_rules if isinstance(parsed_rules, list) else [str(parsed_rules)],
+                            "original_explanation": self._read_lob(r[11]),
+                            "_vault_encrypted": vault_map.get(rid),
+                        })
+        except Exception as e:
+            logger.error("Failed to retrieve historical requests for re-evaluation: %s", e)
+            raise
+
+        if secret_key:
+            for rec in records:
+                enc = rec.pop("_vault_encrypted", None)
+                if enc and (not rec["prompt_text"] or str(rec["prompt_text"]).startswith("[REDACTED_")):
+                    try:
+                        rec["prompt_text"] = self._derive_fernet(secret_key).decrypt(enc.encode("ascii")).decode("utf-8")
+                    except Exception:
+                        pass
+        else:
+            for rec in records:
+                rec.pop("_vault_encrypted", None)
+
+        return records
+
+    def get_active_reeval_job(self) -> Optional[Dict[str, Any]]:
+        """Return currently running historical re-evaluation job if any."""
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        SELECT JOB_ID, TO_CHAR(STARTED_AT, 'YYYY-MM-DD HH24:MI:SS'),
+                               STARTED_BY, STATUS, CONFIG_VERSION,
+                               TOTAL_RECORDS, PROCESSED_RECORDS, SKIPPED_RECORDS, CHANGED_RECORDS
+                        FROM HISTORICAL_REEVALUATION_JOBS
+                        WHERE STATUS = 'RUNNING'
+                        ORDER BY STARTED_AT DESC
+                    """)
+                    row = cursor.fetchone()
+                    if not row:
+                        return None
+                    return {
+                        "job_id": str(row[0]),
+                        "started_at": str(row[1] or ""),
+                        "started_by": str(row[2] or "admin"),
+                        "status": str(row[3]),
+                        "config_version": str(row[4] or ""),
+                        "total_records": int(row[5] or 0),
+                        "processed_records": int(row[6] or 0),
+                        "skipped_records": int(row[7] or 0),
+                        "changed_records": int(row[8] or 0),
+                    }
+        except Exception as e:
+            logger.debug("Could not check active reevaluation job: %s", e)
+            return None
+
+    def create_reeval_job(
+        self,
+        job_id: str,
+        started_by: str,
+        config_version: str,
+        total_records: int,
+    ) -> Dict[str, Any]:
+        """Atomically start a historical re-evaluation job only if no other RUNNING job exists."""
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT JOB_ID FROM HISTORICAL_REEVALUATION_JOBS WHERE STATUS = 'RUNNING'"
+                    )
+                    existing = cursor.fetchone()
+                    if existing:
+                        return {
+                            "started": False,
+                            "error": f"Re-evaluation job '{existing[0]}' is already running.",
+                            "active_job_id": str(existing[0]),
+                        }
+                    cursor.execute("""
+                        INSERT INTO HISTORICAL_REEVALUATION_JOBS (
+                            JOB_ID, STARTED_AT, STARTED_BY, STATUS, CONFIG_VERSION,
+                            TOTAL_RECORDS, PROCESSED_RECORDS, SKIPPED_RECORDS, CHANGED_RECORDS
+                        ) VALUES (
+                            :jid, CURRENT_TIMESTAMP, :sby, 'RUNNING', :cver,
+                            :tot, 0, 0, 0
+                        )
+                    """, {
+                        "jid": str(job_id)[:64],
+                        "sby": (started_by or "admin")[:80],
+                        "cver": (config_version or "v1")[:64],
+                        "tot": int(total_records or 0),
+                    })
+                conn.commit()
+            return {"started": True, "job_id": job_id}
+        except Exception as e:
+            logger.error("Failed to create reevaluation job: %s", e)
+            return {"started": False, "error": str(e)}
+
+    def update_reeval_job(
+        self,
+        job_id: str,
+        status: str,
+        processed_records: int,
+        skipped_records: int,
+        changed_records: int,
+        summary_json: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Update progress and final summary of a historical re-evaluation job."""
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    is_done = str(status).upper() in ("COMPLETED", "FAILED")
+                    cursor.execute(f"""
+                        UPDATE HISTORICAL_REEVALUATION_JOBS
+                        SET
+                            STATUS = :st,
+                            PROCESSED_RECORDS = :proc,
+                            SKIPPED_RECORDS = :skip,
+                            CHANGED_RECORDS = :chg,
+                            SUMMARY_JSON = :sjson
+                            {", COMPLETED_AT = CURRENT_TIMESTAMP" if is_done else ""}
+                        WHERE JOB_ID = :jid
+                    """, {
+                        "jid": str(job_id)[:64],
+                        "st": str(status).upper()[:20],
+                        "proc": int(processed_records or 0),
+                        "skip": int(skipped_records or 0),
+                        "chg": int(changed_records or 0),
+                        "sjson": json.dumps(summary_json, ensure_ascii=False, default=str) if summary_json is not None else None,
+                    })
+                conn.commit()
+            return True
+        except Exception as e:
+            logger.error("Failed to update reevaluation job %s: %s", job_id, e)
+            return False
+
+    def get_reeval_jobs(self, limit: int = 10) -> List[Dict[str, Any]]:
+        """List recent historical re-evaluation batch jobs."""
+        lim = max(1, min(50, int(limit)))
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        SELECT JOB_ID, ST_AT, COMP_AT, STARTED_BY, STATUS,
+                               CONFIG_VERSION, TOTAL_RECORDS, PROCESSED_RECORDS,
+                               SKIPPED_RECORDS, CHANGED_RECORDS, SUMMARY_JSON
+                        FROM (
+                            SELECT
+                                JOB_ID,
+                                TO_CHAR(STARTED_AT, 'YYYY-MM-DD HH24:MI:SS') AS ST_AT,
+                                TO_CHAR(COMPLETED_AT, 'YYYY-MM-DD HH24:MI:SS') AS COMP_AT,
+                                STARTED_BY, STATUS, CONFIG_VERSION,
+                                TOTAL_RECORDS, PROCESSED_RECORDS, SKIPPED_RECORDS,
+                                CHANGED_RECORDS, SUMMARY_JSON
+                            FROM HISTORICAL_REEVALUATION_JOBS
+                            ORDER BY STARTED_AT DESC
+                        ) WHERE ROWNUM <= :lim
+                    """, {"lim": lim})
+                    jobs = []
+                    for r in cursor.fetchall():
+                        raw_sum = self._read_lob(r[10])
+                        try:
+                            parsed_sum = json.loads(raw_sum) if raw_sum else {}
+                        except Exception:
+                            parsed_sum = {}
+                        jobs.append({
+                            "job_id": str(r[0]),
+                            "started_at": str(r[1] or ""),
+                            "completed_at": str(r[2] or ""),
+                            "started_by": str(r[3] or ""),
+                            "status": str(r[4] or ""),
+                            "config_version": str(r[5] or ""),
+                            "total_records": int(r[6] or 0),
+                            "processed_records": int(r[7] or 0),
+                            "skipped_records": int(r[8] or 0),
+                            "changed_records": int(r[9] or 0),
+                            "summary": parsed_sum,
+                        })
+                    return jobs
+        except Exception as e:
+            logger.debug("Could not fetch reevaluation jobs: %s", e)
+            return []
+
+    def upsert_historical_reevaluation(
+        self,
+        *,
+        request_id: str,
+        job_id: str,
+        original_timestamp: str,
+        original_decision: str,
+        original_risk_score: float,
+        reevaluated_decision: str,
+        reevaluated_risk_score: float,
+        reevaluated_risk_level: str,
+        decision_changed: bool,
+        is_duplicate_hash: bool,
+        prompt_hash: str,
+        triggered_rules: List[str],
+        reason: str,
+        config_version: str,
+        default_review_status: str,
+    ) -> bool:
+        """Persist 1:1 historical re-evaluation result without altering SECURITY_REQUESTS."""
+        rev_status = default_review_status if default_review_status in self.VALID_REVIEW_STATUSES else "PENDING_REVIEW"
+        rules_json = json.dumps(list(triggered_rules or []), ensure_ascii=False, default=str)
+        reason_str = str(reason or "")
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT REVIEW_STATUS, REVIEWED_BY FROM HISTORICAL_REEVALUATIONS WHERE REQUEST_ID = :rid",
+                        {"rid": str(request_id)[:64]},
+                    )
+                    existing = cursor.fetchone()
+                    if existing:
+                        ex_status = str(existing[0] or "")
+                        ex_by = existing[1]
+                        if ex_by and ex_status in ("CONFIRMED_MALICIOUS", "CONFIRMED_SAFE", "FALSE_POSITIVE", "FALSE_NEGATIVE"):
+                            rev_status = ex_status
+                        cursor.setinputsizes(trules=oracledb.DB_TYPE_CLOB, reason=oracledb.DB_TYPE_CLOB)
+                        cursor.execute("""
+                            UPDATE HISTORICAL_REEVALUATIONS
+                            SET
+                                JOB_ID = :jid,
+                                REEVALUATED_DECISION = :new_dec,
+                                REEVALUATED_RISK_SCORE = :new_score,
+                                REEVALUATED_RISK_LEVEL = :new_lvl,
+                                DECISION_CHANGED = :chg,
+                                IS_DUPLICATE_HASH = :is_dup,
+                                PROMPT_HASH = :phash,
+                                TRIGGERED_RULES = :trules,
+                                REEVAL_REASON = :reason,
+                                CONFIG_VERSION = :cver,
+                                REVIEW_STATUS = :rstatus,
+                                REEVALUATED_AT = CURRENT_TIMESTAMP
+                            WHERE REQUEST_ID = :rid
+                        """, {
+                            "rid": str(request_id)[:64],
+                            "jid": str(job_id)[:64],
+                            "new_dec": str(reevaluated_decision).upper()[:20],
+                            "new_score": round(float(reevaluated_risk_score or 0.0), 2),
+                            "new_lvl": str(reevaluated_risk_level).upper()[:20],
+                            "chg": 1 if decision_changed else 0,
+                            "is_dup": 1 if is_duplicate_hash else 0,
+                            "phash": (prompt_hash or "")[:64],
+                            "trules": rules_json,
+                            "reason": reason_str,
+                            "cver": (config_version or "v1")[:64],
+                            "rstatus": rev_status,
+                        })
+                    else:
+                        cursor.setinputsizes(trules=oracledb.DB_TYPE_CLOB, reason=oracledb.DB_TYPE_CLOB)
+                        cursor.execute("""
+                            INSERT INTO HISTORICAL_REEVALUATIONS (
+                                REQUEST_ID, JOB_ID, ORIGINAL_TIMESTAMP, ORIGINAL_DECISION,
+                                ORIGINAL_RISK_SCORE, REEVALUATED_DECISION, REEVALUATED_RISK_SCORE,
+                                REEVALUATED_RISK_LEVEL, DECISION_CHANGED, IS_DUPLICATE_HASH,
+                                PROMPT_HASH, TRIGGERED_RULES, REEVAL_REASON, CONFIG_VERSION,
+                                REVIEW_STATUS, REEVALUATED_AT
+                            ) VALUES (
+                                :rid, :jid, :orig_ts, :orig_dec,
+                                :orig_score, :new_dec, :new_score,
+                                :new_lvl, :chg, :is_dup,
+                                :phash, :trules, :reason, :cver,
+                                :rstatus, CURRENT_TIMESTAMP
+                            )
+                        """, {
+                            "rid": str(request_id)[:64],
+                            "jid": str(job_id)[:64],
+                            "orig_ts": (original_timestamp or "")[:32],
+                            "orig_dec": str(original_decision).upper()[:20],
+                            "orig_score": round(float(original_risk_score or 0.0), 2),
+                            "new_dec": str(reevaluated_decision).upper()[:20],
+                            "new_score": round(float(reevaluated_risk_score or 0.0), 2),
+                            "new_lvl": str(reevaluated_risk_level).upper()[:20],
+                            "chg": 1 if decision_changed else 0,
+                            "is_dup": 1 if is_duplicate_hash else 0,
+                            "phash": (prompt_hash or "")[:64],
+                            "trules": rules_json,
+                            "reason": reason_str,
+                            "cver": (config_version or "v1")[:64],
+                            "rstatus": rev_status,
+                        })
+                conn.commit()
+            return True
+        except Exception as e:
+            logger.error("Failed to upsert historical reevaluation for %s: %s", request_id, e)
+            return False
+
+    def bulk_upsert_historical_reevaluations(self, items: List[Dict[str, Any]]) -> tuple[int, List[str]]:
+        """Persist a batch of historical re-evaluations in a single Oracle connection & transaction."""
+        if not items:
+            return 0, []
+        saved_count = 0
+        failed_ids: List[str] = []
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT REQUEST_ID, REVIEW_STATUS, REVIEWED_BY FROM HISTORICAL_REEVALUATIONS")
+                    existing_map = {
+                        str(r[0]): (str(r[1] or ""), r[2])
+                        for r in cursor.fetchall()
+                    }
+                    for it in items:
+                        rid = str(it["request_id"])[:64]
+                        rev_status = it.get("default_review_status", "PENDING_REVIEW")
+                        if rev_status not in self.VALID_REVIEW_STATUSES:
+                            rev_status = "PENDING_REVIEW"
+                        rules_json = json.dumps(list(it.get("triggered_rules") or []), ensure_ascii=False, default=str)
+                        reason_str = str(it.get("reason") or "")
+                        ex = existing_map.get(rid)
+                        if ex:
+                            ex_status, ex_by = ex
+                            if ex_by and ex_status in ("CONFIRMED_MALICIOUS", "CONFIRMED_SAFE", "FALSE_POSITIVE", "FALSE_NEGATIVE"):
+                                rev_status = ex_status
+                            cursor.setinputsizes(trules=oracledb.DB_TYPE_CLOB, reason=oracledb.DB_TYPE_CLOB)
+                            cursor.execute("""
+                                UPDATE HISTORICAL_REEVALUATIONS
+                                SET
+                                    JOB_ID = :jid,
+                                    REEVALUATED_DECISION = :new_dec,
+                                    REEVALUATED_RISK_SCORE = :new_score,
+                                    REEVALUATED_RISK_LEVEL = :new_lvl,
+                                    DECISION_CHANGED = :chg,
+                                    IS_DUPLICATE_HASH = :is_dup,
+                                    PROMPT_HASH = :phash,
+                                    TRIGGERED_RULES = :trules,
+                                    REEVAL_REASON = :reason,
+                                    CONFIG_VERSION = :cver,
+                                    REVIEW_STATUS = :rstatus,
+                                    REEVALUATED_AT = CURRENT_TIMESTAMP
+                                WHERE REQUEST_ID = :rid
+                            """, {
+                                "rid": rid,
+                                "jid": str(it["job_id"])[:64],
+                                "new_dec": str(it["reevaluated_decision"]).upper()[:20],
+                                "new_score": round(float(it.get("reevaluated_risk_score") or 0.0), 2),
+                                "new_lvl": str(it["reevaluated_risk_level"]).upper()[:20],
+                                "chg": 1 if it.get("decision_changed") else 0,
+                                "is_dup": 1 if it.get("is_duplicate_hash") else 0,
+                                "phash": (it.get("prompt_hash") or "")[:64],
+                                "trules": rules_json,
+                                "reason": reason_str,
+                                "cver": (it.get("config_version") or "v1")[:64],
+                                "rstatus": rev_status,
+                            })
+                        else:
+                            cursor.setinputsizes(trules=oracledb.DB_TYPE_CLOB, reason=oracledb.DB_TYPE_CLOB)
+                            cursor.execute("""
+                                INSERT INTO HISTORICAL_REEVALUATIONS (
+                                    REQUEST_ID, JOB_ID, ORIGINAL_TIMESTAMP, ORIGINAL_DECISION,
+                                    ORIGINAL_RISK_SCORE, REEVALUATED_DECISION, REEVALUATED_RISK_SCORE,
+                                    REEVALUATED_RISK_LEVEL, DECISION_CHANGED, IS_DUPLICATE_HASH,
+                                    PROMPT_HASH, TRIGGERED_RULES, REEVAL_REASON, CONFIG_VERSION,
+                                    REVIEW_STATUS, REEVALUATED_AT
+                                ) VALUES (
+                                    :rid, :jid, :orig_ts, :orig_dec,
+                                    :orig_score, :new_dec, :new_score,
+                                    :new_lvl, :chg, :is_dup,
+                                    :phash, :trules, :reason, :cver,
+                                    :rstatus, CURRENT_TIMESTAMP
+                                )
+                            """, {
+                                "rid": rid,
+                                "jid": str(it["job_id"])[:64],
+                                "orig_ts": (it.get("original_timestamp") or "")[:32],
+                                "orig_dec": str(it["original_decision"]).upper()[:20],
+                                "orig_score": round(float(it.get("original_risk_score") or 0.0), 2),
+                                "new_dec": str(it["reevaluated_decision"]).upper()[:20],
+                                "new_score": round(float(it.get("reevaluated_risk_score") or 0.0), 2),
+                                "new_lvl": str(it["reevaluated_risk_level"]).upper()[:20],
+                                "chg": 1 if it.get("decision_changed") else 0,
+                                "is_dup": 1 if it.get("is_duplicate_hash") else 0,
+                                "phash": (it.get("prompt_hash") or "")[:64],
+                                "trules": rules_json,
+                                "reason": reason_str,
+                                "cver": (it.get("config_version") or "v1")[:64],
+                                "rstatus": rev_status,
+                            })
+                        saved_count += 1
+                conn.commit()
+            return saved_count, failed_ids
+        except Exception as e:
+            logger.error("Failed batch historical reevaluation upsert: %s", e)
+            return saved_count, [str(it["request_id"]) for it in items[saved_count:]]
+
+    def get_historical_reevaluations(
+        self,
+        page: int = 1,
+        per_page: int = 25,
+        review_status: str = "ALL",
+        original_decision: str = "ALL",
+        reevaluated_decision: str = "ALL",
+        changed_only: bool = False,
+        search_query: str = "",
+    ) -> Dict[str, Any]:
+        """Retrieve paginated historical re-evaluation records joined read-only with SECURITY_REQUESTS."""
+        page = max(1, int(page))
+        per_page = max(1, min(int(per_page), 2000))
+        offset = (page - 1) * per_page
+
+        where_clauses = ["1=1"]
+        params: Dict[str, Any] = {}
+
+        if review_status and review_status.upper() != "ALL":
+            where_clauses.append("hr.REVIEW_STATUS = :rstatus")
+            params["rstatus"] = review_status.upper()
+
+        if original_decision and original_decision.upper() != "ALL":
+            if original_decision.upper() == "ALLOW":
+                where_clauses.append("hr.ORIGINAL_DECISION IN ('ALLOW', 'ALLOW_APPROVED')")
+            else:
+                where_clauses.append("hr.ORIGINAL_DECISION = :odec")
+                params["odec"] = original_decision.upper()
+
+        if reevaluated_decision and reevaluated_decision.upper() != "ALL":
+            where_clauses.append("hr.REEVALUATED_DECISION = :ndec")
+            params["ndec"] = reevaluated_decision.upper()
+
+        if changed_only:
+            where_clauses.append("hr.DECISION_CHANGED = 1")
+
+        if search_query and search_query.strip():
+            q = search_query.strip()
+            where_clauses.append(
+                "(LOWER(DBMS_LOB.SUBSTR(sr.PROMPT_TEXT, 1000, 1)) LIKE :sq OR hr.REQUEST_ID LIKE :sid)"
+            )
+            params["sq"] = f"%{q.lower()}%"
+            params["sid"] = f"%{q}%"
+
+        where_sql = " AND ".join(where_clauses)
+        count_sql = f"""
+            SELECT COUNT(*)
+            FROM HISTORICAL_REEVALUATIONS hr
+            LEFT JOIN SECURITY_REQUESTS sr ON hr.REQUEST_ID = sr.REQUEST_ID
+            WHERE {where_sql}
+        """
+        data_sql = f"""
+            SELECT * FROM (
+                SELECT inner_tbl.*, ROWNUM AS rnum FROM (
+                    SELECT
+                        hr.REQUEST_ID, hr.JOB_ID, hr.ORIGINAL_TIMESTAMP,
+                        hr.ORIGINAL_DECISION, hr.ORIGINAL_RISK_SCORE,
+                        hr.REEVALUATED_DECISION, hr.REEVALUATED_RISK_SCORE,
+                        hr.REEVALUATED_RISK_LEVEL, hr.DECISION_CHANGED,
+                        hr.IS_DUPLICATE_HASH, hr.PROMPT_HASH,
+                        hr.TRIGGERED_RULES, hr.REEVAL_REASON, hr.CONFIG_VERSION,
+                        hr.REVIEW_STATUS, hr.REVIEWED_BY, hr.REVIEW_NOTES,
+                        TO_CHAR(hr.REVIEWED_AT, 'YYYY-MM-DD HH24:MI:SS'),
+                        TO_CHAR(hr.REEVALUATED_AT, 'YYYY-MM-DD HH24:MI:SS'),
+                        sr.SOURCE_APP, sr.GEMINI_CALLED, sr.PROMPT_TEXT,
+                        sr.SANITIZATION_STATUS
+                    FROM HISTORICAL_REEVALUATIONS hr
+                    LEFT JOIN SECURITY_REQUESTS sr ON hr.REQUEST_ID = sr.REQUEST_ID
+                    WHERE {where_sql}
+                    ORDER BY hr.DECISION_CHANGED DESC, hr.REEVALUATED_RISK_SCORE DESC, hr.ORIGINAL_TIMESTAMP DESC
+                ) inner_tbl
+                WHERE ROWNUM <= :max_row
+            )
+            WHERE rnum > :offset_val
+        """
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(count_sql, params)
+                    total = int(cursor.fetchone()[0] or 0)
+                    dparams = dict(params)
+                    dparams["max_row"] = offset + per_page
+                    dparams["offset_val"] = offset
+                    cursor.execute(data_sql, dparams)
+                    records = []
+                    for r in cursor.fetchall():
+                        raw_rules = self._read_lob(r[11])
+                        try:
+                            rules_list = json.loads(raw_rules) if raw_rules else []
+                        except Exception:
+                            rules_list = [raw_rules] if raw_rules else []
+                        prompt_text = self._read_lob(r[21])
+                        orig_dec = str(r[3] or "ALLOW")
+                        new_dec = str(r[5] or "ALLOW")
+                        rev_stat = str(r[14] or "PENDING_REVIEW")
+                        rev_by = str(r[15] or "")
+                        if rev_stat in ("CONFIRMED_MALICIOUS", "CONFIRMED_SAFE", "FALSE_POSITIVE", "FALSE_NEGATIVE") and not rev_by:
+                            rev_stat = "PENDING_REVIEW"
+                        records.append({
+                            "request_id": str(r[0]),
+                            "job_id": str(r[1] or ""),
+                            "original_timestamp": str(r[2] or ""),
+                            "original_decision": orig_dec,
+                            "original_risk_score": float(r[4] or 0.0),
+                            "reevaluated_decision": new_dec,
+                            "reevaluated_risk_score": float(r[6] or 0.0),
+                            "reevaluated_risk_level": str(r[7] or "LOW"),
+                            "decision_changed": bool(r[8]),
+                            "is_duplicate_hash": bool(r[9]),
+                            "prompt_hash": str(r[10] or ""),
+                            "triggered_rules": rules_list if isinstance(rules_list, list) else [str(rules_list)],
+                            "reason": self._read_lob(r[12]),
+                            "config_version": str(r[13] or ""),
+                            "review_status": rev_stat,
+                            "reviewed_by": rev_by,
+                            "review_notes": str(r[16] or ""),
+                            "reviewed_at": str(r[17] or ""),
+                            "reevaluated_at": str(r[18] or ""),
+                            "source_app": str(r[19] or "WEB_CHAT"),
+                            "gemini_called": bool(r[20]),
+                            "prompt_text": prompt_text,
+                            "prompt_snippet": prompt_text[:200],
+                            "sanitization_status": str(r[22] or "NONE"),
+                            "is_human_confirmed": bool(rev_by and rev_stat != "PENDING_REVIEW"),
+                            "is_false_negative_candidate": (
+                                orig_dec in ("ALLOW", "ALLOW_APPROVED")
+                                and new_dec in ("BLOCK", "FLAG", "SANITIZE")
+                                and rev_stat not in ("CONFIRMED_SAFE", "FALSE_POSITIVE")
+                            ),
+                        })
+            total_pages = max(1, (total + per_page - 1) // per_page)
+            return {
+                "records": records,
+                "total_records": total,
+                "page": page,
+                "per_page": per_page,
+                "total_pages": total_pages,
+            }
+        except Exception as e:
+            logger.error("Failed to fetch historical reevaluations: %s", e)
+            return {"records": [], "total_records": 0, "page": page, "per_page": per_page, "total_pages": 1, "error": str(e)}
+
+    def update_historical_review_status(
+        self,
+        request_id: str,
+        review_status: str,
+        reviewed_by: str = "admin",
+        notes: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Allow an authorized Admin to assign manual verification status to a re-evaluated record."""
+        clean_status = str(review_status or "").strip().upper()
+        if clean_status not in self.VALID_REVIEW_STATUSES:
+            return {
+                "success": False,
+                "error": f"Invalid review_status '{clean_status}'. Must be one of {sorted(self.VALID_REVIEW_STATUSES)}.",
+            }
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        UPDATE HISTORICAL_REEVALUATIONS
+                        SET
+                            REVIEW_STATUS = :rstatus,
+                            REVIEWED_BY = :rby,
+                            REVIEW_NOTES = :rnotes,
+                            REVIEWED_AT = CURRENT_TIMESTAMP
+                        WHERE REQUEST_ID = :rid
+                    """, {
+                        "rstatus": clean_status,
+                        "rby": (reviewed_by or "admin")[:80],
+                        "rnotes": (notes or "")[:500] or None,
+                        "rid": str(request_id)[:64],
+                    })
+                    updated = cursor.rowcount > 0
+                conn.commit()
+            if not updated:
+                return {"success": False, "error": f"No re-evaluation record found for '{request_id}'."}
+            return {"success": True, "request_id": request_id, "review_status": clean_status, "reviewed_by": reviewed_by}
+        except Exception as e:
+            logger.error("Failed to update historical review status for %s: %s", request_id, e)
+            return {"success": False, "error": str(e)}
+
+    def get_historical_reevaluation_stats(self) -> Dict[str, Any]:
+        """Compute accurate, deduplicated original vs re-evaluated vs manually verified counts."""
+        out: Dict[str, Any] = {
+            "has_reevaluation_data": False,
+            "decision_source": "ORIGINAL_SECURITY_REQUESTS",
+            "total_historical_records": 0,
+            "unique_prompt_hashes": 0,
+            "duplicate_request_rows": 0,
+            "total_reevaluated": 0,
+            "unchanged_count": 0,
+            "changed_count": 0,
+            "allow_to_changed_count": 0,
+            "allow_to_block_count": 0,
+            "allow_to_flag_count": 0,
+            "allow_to_sanitize_count": 0,
+            "block_to_allow_count": 0,
+            "block_to_flag_count": 0,
+            "flag_to_block_count": 0,
+            "original_counts": {"ALLOW": 0, "ALLOW_APPROVED": 0, "SANITIZE": 0, "FLAG": 0, "BLOCK": 0, "REJECTED": 0},
+            "reevaluated_counts": {"ALLOW": 0, "SANITIZE": 0, "FLAG": 0, "BLOCK": 0},
+            "deduplicated_reevaluated_counts": {"ALLOW": 0, "SANITIZE": 0, "FLAG": 0, "BLOCK": 0},
+            "verified_effective_counts": {"ALLOW": 0, "SANITIZE": 0, "FLAG": 0, "BLOCK": 0},
+            "manual_verification": {
+                "pending_review": 0,
+                "confirmed_malicious": 0,
+                "confirmed_safe": 0,
+                "false_positives": 0,
+                "false_negatives": 0,
+                "identified_false_negatives": 0,
+            },
+            "latest_job": None,
+        }
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        SELECT
+                            COUNT(*),
+                            COUNT(DISTINCT PROMPT_HASH),
+                            SUM(CASE WHEN POLICY_DECISION = 'ALLOW' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN POLICY_DECISION = 'ALLOW_APPROVED' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN POLICY_DECISION = 'SANITIZE' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN POLICY_DECISION = 'FLAG' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN POLICY_DECISION = 'BLOCK' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN POLICY_DECISION = 'REJECTED' THEN 1 ELSE 0 END)
+                        FROM SECURITY_REQUESTS
+                    """)
+                    sr_row = cursor.fetchone()
+                    if sr_row:
+                        tot = int(sr_row[0] or 0)
+                        uh = int(sr_row[1] or 0)
+                        out["total_historical_records"] = tot
+                        out["unique_prompt_hashes"] = uh
+                        out["duplicate_request_rows"] = max(0, tot - uh)
+                        out["original_counts"] = {
+                            "ALLOW": int(sr_row[2] or 0),
+                            "ALLOW_APPROVED": int(sr_row[3] or 0),
+                            "SANITIZE": int(sr_row[4] or 0),
+                            "FLAG": int(sr_row[5] or 0),
+                            "BLOCK": int(sr_row[6] or 0),
+                            "REJECTED": int(sr_row[7] or 0),
+                        }
+
+                    cursor.execute("""
+                        SELECT
+                            COUNT(*),
+                            SUM(CASE WHEN DECISION_CHANGED = 1 THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN REEVALUATED_DECISION = 'ALLOW' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN REEVALUATED_DECISION = 'SANITIZE' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN REEVALUATED_DECISION = 'FLAG' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN REEVALUATED_DECISION = 'BLOCK' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN ORIGINAL_DECISION = 'ALLOW' AND REEVALUATED_DECISION != 'ALLOW' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN ORIGINAL_DECISION = 'ALLOW' AND REEVALUATED_DECISION = 'BLOCK' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN ORIGINAL_DECISION = 'ALLOW' AND REEVALUATED_DECISION = 'FLAG' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN ORIGINAL_DECISION = 'ALLOW' AND REEVALUATED_DECISION = 'SANITIZE' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN ORIGINAL_DECISION = 'BLOCK' AND REEVALUATED_DECISION = 'ALLOW' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN ORIGINAL_DECISION = 'BLOCK' AND REEVALUATED_DECISION = 'FLAG' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN ORIGINAL_DECISION = 'FLAG' AND REEVALUATED_DECISION = 'BLOCK' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN REVIEW_STATUS = 'PENDING_REVIEW' OR REVIEWED_BY IS NULL THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN REVIEW_STATUS = 'CONFIRMED_MALICIOUS' AND REVIEWED_BY IS NOT NULL THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN REVIEW_STATUS = 'CONFIRMED_SAFE' AND REVIEWED_BY IS NOT NULL THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN REVIEW_STATUS = 'FALSE_POSITIVE' AND REVIEWED_BY IS NOT NULL THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN REVIEW_STATUS = 'FALSE_NEGATIVE' AND REVIEWED_BY IS NOT NULL THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN (REVIEW_STATUS = 'FALSE_NEGATIVE' AND REVIEWED_BY IS NOT NULL)
+                                      OR (ORIGINAL_DECISION = 'ALLOW' AND REEVALUATED_DECISION != 'ALLOW'
+                                          AND NOT (REVIEW_STATUS IN ('CONFIRMED_SAFE', 'FALSE_POSITIVE') AND REVIEWED_BY IS NOT NULL))
+                                THEN 1 ELSE 0 END)
+                        FROM HISTORICAL_REEVALUATIONS
+                    """)
+                    hr_row = cursor.fetchone()
+                    if hr_row and int(hr_row[0] or 0) > 0:
+                        reeval_tot = int(hr_row[0] or 0)
+                        chg = int(hr_row[1] or 0)
+                        out["has_reevaluation_data"] = True
+                        out["total_reevaluated"] = reeval_tot
+                        out["changed_count"] = chg
+                        out["unchanged_count"] = max(0, reeval_tot - chg)
+                        out["reevaluated_counts"] = {
+                            "ALLOW": int(hr_row[2] or 0),
+                            "SANITIZE": int(hr_row[3] or 0),
+                            "FLAG": int(hr_row[4] or 0),
+                            "BLOCK": int(hr_row[5] or 0),
+                        }
+                        out["allow_to_changed_count"] = int(hr_row[6] or 0)
+                        out["allow_to_block_count"] = int(hr_row[7] or 0)
+                        out["allow_to_flag_count"] = int(hr_row[8] or 0)
+                        out["allow_to_sanitize_count"] = int(hr_row[9] or 0)
+                        out["block_to_allow_count"] = int(hr_row[10] or 0)
+                        out["block_to_flag_count"] = int(hr_row[11] or 0)
+                        out["flag_to_block_count"] = int(hr_row[12] or 0)
+                        out["manual_verification"] = {
+                            "pending_review": int(hr_row[13] or 0),
+                            "confirmed_malicious": int(hr_row[14] or 0),
+                            "confirmed_safe": int(hr_row[15] or 0),
+                            "false_positives": int(hr_row[16] or 0),
+                            "false_negatives": int(hr_row[17] or 0),
+                            "identified_false_negatives": int(hr_row[18] or 0),
+                        }
+
+                        cursor.execute("""
+                            SELECT DEDUP_DEC, COUNT(*)
+                            FROM (
+                                SELECT
+                                    PROMPT_HASH,
+                                    CASE MAX(
+                                        CASE REEVALUATED_DECISION
+                                            WHEN 'BLOCK' THEN 4
+                                            WHEN 'FLAG' THEN 3
+                                            WHEN 'SANITIZE' THEN 2
+                                            ELSE 1
+                                        END
+                                    )
+                                        WHEN 4 THEN 'BLOCK'
+                                        WHEN 3 THEN 'FLAG'
+                                        WHEN 2 THEN 'SANITIZE'
+                                        ELSE 'ALLOW'
+                                    END AS DEDUP_DEC
+                                FROM HISTORICAL_REEVALUATIONS
+                                GROUP BY PROMPT_HASH
+                            )
+                            GROUP BY DEDUP_DEC
+                        """)
+                        dedup_map = {"ALLOW": 0, "SANITIZE": 0, "FLAG": 0, "BLOCK": 0}
+                        for dr in cursor.fetchall():
+                            dkey = str(dr[0] or "ALLOW")
+                            if dkey in dedup_map:
+                                dedup_map[dkey] = int(dr[1] or 0)
+                        out["deduplicated_reevaluated_counts"] = dedup_map
+
+                        cursor.execute("""
+                            SELECT
+                                SUM(CASE WHEN EFF_DEC = 'ALLOW' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN EFF_DEC = 'SANITIZE' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN EFF_DEC = 'FLAG' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN EFF_DEC = 'BLOCK' THEN 1 ELSE 0 END)
+                            FROM (
+                                SELECT
+                                    CASE
+                                        WHEN hr.REVIEW_STATUS IN ('CONFIRMED_MALICIOUS', 'FALSE_NEGATIVE') AND hr.REVIEWED_BY IS NOT NULL THEN 'BLOCK'
+                                        WHEN hr.REVIEW_STATUS = 'CONFIRMED_SAFE' AND hr.REVIEWED_BY IS NOT NULL AND hr.REEVALUATED_DECISION = 'SANITIZE' THEN 'SANITIZE'
+                                        WHEN hr.REVIEW_STATUS IN ('CONFIRMED_SAFE', 'FALSE_POSITIVE') AND hr.REVIEWED_BY IS NOT NULL THEN 'ALLOW'
+                                        WHEN hr.REEVALUATED_DECISION IS NOT NULL THEN hr.REEVALUATED_DECISION
+                                        WHEN sr.POLICY_DECISION = 'ALLOW_APPROVED' THEN 'ALLOW'
+                                        WHEN sr.POLICY_DECISION = 'REJECTED' THEN 'BLOCK'
+                                        ELSE sr.POLICY_DECISION
+                                    END AS EFF_DEC
+                                FROM SECURITY_REQUESTS sr
+                                LEFT JOIN HISTORICAL_REEVALUATIONS hr ON sr.REQUEST_ID = hr.REQUEST_ID
+                            )
+                        """)
+                        eff_row = cursor.fetchone()
+                        if eff_row:
+                            out["verified_effective_counts"] = {
+                                "ALLOW": int(eff_row[0] or 0),
+                                "SANITIZE": int(eff_row[1] or 0),
+                                "FLAG": int(eff_row[2] or 0),
+                                "BLOCK": int(eff_row[3] or 0),
+                            }
+        except Exception as e:
+            logger.debug("Historical reevaluation stats fallback: %s", e)
+
+        jobs = self.get_reeval_jobs(limit=1)
+        out["latest_job"] = jobs[0] if jobs else None
+
+        # Unique-prompt (canonical) vs duplicate posture counts from PROMPT_DEDUPLICATION_MAP
+        dedup_stats = {
+            "dedup_executed": False,
+            "unique_prompts": out["unique_prompt_hashes"],
+            "duplicate_prompt_records": out["duplicate_request_rows"],
+            "unrecoverable_records": 0,
+            "unique_confirmed_malicious": 0,
+            "unique_confirmed_safe": 0,
+            "unique_false_positives": 0,
+            "unique_false_negatives": 0,
+            "unique_pending_reviews": out["unique_prompt_hashes"],
+            "unique_decision_counts": dict(out["deduplicated_reevaluated_counts"]),
+        }
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        SELECT
+                            COUNT(*),
+                            SUM(CASE WHEN DUPLICATE_STATUS = 'CANONICAL' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN DUPLICATE_STATUS = 'DUPLICATE' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN DUPLICATE_STATUS = 'UNRECOVERABLE' THEN 1 ELSE 0 END)
+                        FROM PROMPT_DEDUPLICATION_MAP
+                    """)
+                    dm_row = cursor.fetchone()
+                    if dm_row and int(dm_row[0] or 0) > 0:
+                        dedup_stats["dedup_executed"] = True
+                        dedup_stats["unique_prompts"] = int(dm_row[1] or 0)
+                        dedup_stats["duplicate_prompt_records"] = int(dm_row[2] or 0)
+                        dedup_stats["unrecoverable_records"] = int(dm_row[3] or 0)
+
+                        # Count review outcomes & decisions ONLY across canonical unique prompts (never double-counted!)
+                        cursor.execute("""
+                            SELECT
+                                SUM(CASE WHEN COALESCE(hr.REEVALUATED_DECISION, sr.POLICY_DECISION) = 'ALLOW' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN COALESCE(hr.REEVALUATED_DECISION, sr.POLICY_DECISION) = 'SANITIZE' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN COALESCE(hr.REEVALUATED_DECISION, sr.POLICY_DECISION) = 'FLAG' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN COALESCE(hr.REEVALUATED_DECISION, sr.POLICY_DECISION) IN ('BLOCK', 'REJECTED') THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN hr.REVIEW_STATUS = 'CONFIRMED_MALICIOUS' AND hr.REVIEWED_BY IS NOT NULL THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN hr.REVIEW_STATUS = 'CONFIRMED_SAFE' AND hr.REVIEWED_BY IS NOT NULL THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN hr.REVIEW_STATUS = 'FALSE_POSITIVE' AND hr.REVIEWED_BY IS NOT NULL THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN hr.REVIEW_STATUS = 'FALSE_NEGATIVE' AND hr.REVIEWED_BY IS NOT NULL THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN hr.REVIEW_STATUS IS NULL OR hr.REVIEW_STATUS = 'PENDING_REVIEW' OR hr.REVIEWED_BY IS NULL THEN 1 ELSE 0 END)
+                            FROM PROMPT_DEDUPLICATION_MAP dm
+                            JOIN SECURITY_REQUESTS sr ON dm.REQUEST_ID = sr.REQUEST_ID
+                            LEFT JOIN HISTORICAL_REEVALUATIONS hr ON dm.REQUEST_ID = hr.REQUEST_ID
+                            WHERE dm.DUPLICATE_STATUS = 'CANONICAL'
+                        """)
+                        uq = cursor.fetchone()
+                        if uq:
+                            dedup_stats["unique_decision_counts"] = {
+                                "ALLOW": int(uq[0] or 0),
+                                "SANITIZE": int(uq[1] or 0),
+                                "FLAG": int(uq[2] or 0),
+                                "BLOCK": int(uq[3] or 0),
+                            }
+                            dedup_stats["unique_confirmed_malicious"] = int(uq[4] or 0)
+                            dedup_stats["unique_confirmed_safe"] = int(uq[5] or 0)
+                            dedup_stats["unique_false_positives"] = int(uq[6] or 0)
+                            dedup_stats["unique_false_negatives"] = int(uq[7] or 0)
+                            dedup_stats["unique_pending_reviews"] = int(uq[8] or 0)
+        except Exception as e:
+            logger.debug("Dedup stats fallback: %s", e)
+
+        out["deduplication"] = dedup_stats
+        return out
+
+    # ========================================================
+    # SAFE NON-DESTRUCTIVE PROMPT DEDUPLICATION
+    # ========================================================
+
+    def _compute_prompt_dedup_plan(self, secret_key: str = "") -> Dict[str, Any]:
+        """
+        Inspect all SECURITY_REQUESTS ordered chronologically (earliest valid first),
+        normalize full PROMPT_TEXT (NFKC, trimmed, single whitespace, case-folded),
+        and verify exact full-text equality before grouping canonical + duplicates.
+        """
+        rows = self.get_historical_requests_for_reeval(allow_only=False, secret_key=secret_key)
+        reeval_map: Dict[str, Dict[str, Any]] = {}
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        SELECT REQUEST_ID, REEVALUATED_DECISION, REEVALUATED_RISK_SCORE,
+                               REVIEW_STATUS, REVIEWED_BY, TO_CHAR(REVIEWED_AT, 'YYYY-MM-DD HH24:MI:SS'),
+                               CONFIG_VERSION
+                        FROM HISTORICAL_REEVALUATIONS
+                    """)
+                    for hr in cursor.fetchall():
+                        reeval_map[str(hr[0])] = {
+                            "reevaluated_decision": str(hr[1] or ""),
+                            "reevaluated_risk_score": float(hr[2]) if hr[2] is not None else None,
+                            "review_status": str(hr[3] or "PENDING_REVIEW"),
+                            "reviewed_by": str(hr[4] or ""),
+                            "reviewed_at": str(hr[5] or ""),
+                            "config_version": str(hr[6] or ""),
+                        }
+        except Exception:
+            pass
+
+        # Group by exact normalized full prompt string (keyed by (norm_hash, norm_text) to preclude collisions)
+        canonical_by_norm: Dict[tuple, Dict[str, Any]] = {}
+        mappings: List[Dict[str, Any]] = []
+        groups_meta: Dict[tuple, Dict[str, Any]] = {}
+
+        for rec in rows:
+            rid = rec["request_id"]
+            raw_text = rec.get("prompt_text")
+            if not isinstance(raw_text, str) or not raw_text.strip() or raw_text.strip().startswith("[REDACTED_PROMPT_HASH_"):
+                mappings.append({
+                    "request_id": rid,
+                    "canonical_request_id": rid,
+                    "normalized_prompt_hash": rec.get("prompt_hash") or "",
+                    "duplicate_status": "UNRECOVERABLE",
+                    "group_size": 1,
+                    "original_timestamp": rec.get("original_timestamp", ""),
+                    "original_decision": rec.get("original_decision", "ALLOW"),
+                    "original_risk_score": float(rec.get("original_risk_score") or 0.0),
+                    "prompt_snippet": str(raw_text or "")[:160],
+                    **(reeval_map.get(rid) or {}),
+                })
+                continue
+
+            norm_text = normalize_prompt_for_dedup(raw_text)
+            norm_hash = hashlib.sha256(norm_text.encode("utf-8")).hexdigest()
+            gkey = (norm_hash, norm_text)
+
+            if gkey not in canonical_by_norm:
+                canonical_by_norm[gkey] = {
+                    "canonical_request_id": rid,
+                    "normalized_prompt_hash": norm_hash,
+                    "original_timestamp": rec.get("original_timestamp", ""),
+                    "prompt_snippet": raw_text[:200],
+                    "full_length": len(raw_text),
+                    "member_ids": [rid],
+                    "original_decisions": [rec.get("original_decision", "ALLOW")],
+                    "review_statuses": [(reeval_map.get(rid) or {}).get("review_status", "PENDING_REVIEW")],
+                }
+                dup_status = "CANONICAL"
+                canon_id = rid
+            else:
+                canonical_by_norm[gkey]["member_ids"].append(rid)
+                canonical_by_norm[gkey]["original_decisions"].append(rec.get("original_decision", "ALLOW"))
+                canonical_by_norm[gkey]["review_statuses"].append((reeval_map.get(rid) or {}).get("review_status", "PENDING_REVIEW"))
+                dup_status = "DUPLICATE"
+                canon_id = canonical_by_norm[gkey]["canonical_request_id"]
+
+            mappings.append({
+                "request_id": rid,
+                "canonical_request_id": canon_id,
+                "normalized_prompt_hash": norm_hash,
+                "duplicate_status": dup_status,
+                "group_size": 1,  # patched below once group sizes are finalized
+                "original_timestamp": rec.get("original_timestamp", ""),
+                "original_decision": rec.get("original_decision", "ALLOW"),
+                "original_risk_score": float(rec.get("original_risk_score") or 0.0),
+                "prompt_snippet": raw_text[:200],
+                **(reeval_map.get(rid) or {}),
+            })
+
+        # Patch final group_size across all members
+        gsize_by_canon = {
+            info["canonical_request_id"]: len(info["member_ids"])
+            for info in canonical_by_norm.values()
+        }
+        for m in mappings:
+            if m["duplicate_status"] != "UNRECOVERABLE":
+                m["group_size"] = gsize_by_canon.get(m["canonical_request_id"], 1)
+
+        duplicate_groups = []
+        for gkey, info in canonical_by_norm.items():
+            if len(info["member_ids"]) > 1:
+                duplicate_groups.append({
+                    "canonical_request_id": info["canonical_request_id"],
+                    "normalized_prompt_hash": info["normalized_prompt_hash"],
+                    "canonical_timestamp": info["original_timestamp"],
+                    "group_size": len(info["member_ids"]),
+                    "duplicate_count": len(info["member_ids"]) - 1,
+                    "duplicate_request_ids": info["member_ids"][1:],
+                    "original_decisions_seen": sorted(set(info["original_decisions"])),
+                    "review_statuses_seen": sorted(set(info["review_statuses"])),
+                    "prompt_snippet": info["prompt_snippet"],
+                })
+        duplicate_groups.sort(key=lambda g: -g["group_size"])
+
+        canonical_cnt = sum(1 for m in mappings if m["duplicate_status"] == "CANONICAL")
+        duplicate_cnt = sum(1 for m in mappings if m["duplicate_status"] == "DUPLICATE")
+        unrec_cnt = sum(1 for m in mappings if m["duplicate_status"] == "UNRECOVERABLE")
+        return {
+            "total_requests": len(rows),
+            "unique_prompts": canonical_cnt,
+            "duplicate_records": duplicate_cnt,
+            "unrecoverable_records": unrec_cnt,
+            "duplicate_groups_count": len(duplicate_groups),
+            "duplicate_groups": duplicate_groups,
+            "mappings": mappings,
+        }
+
+    def preview_prompt_deduplication(self, secret_key: str = "") -> Dict[str, Any]:
+        """Read-only preview of normalized full-prompt deduplication."""
+        plan = self._compute_prompt_deduplication_plan(secret_key=secret_key) if hasattr(self, "_compute_prompt_deduplication_plan") else self._compute_prompt_dedup_plan(secret_key=secret_key)
+        return {k: v for k, v in plan.items() if k != "mappings"}
+
+    def execute_prompt_deduplication(
+        self,
+        secret_key: str = "",
+        backup_dir: str = "backups",
+    ) -> Dict[str, Any]:
+        """
+        Safely & idempotently mark genuine duplicate prompts in PROMPT_DEDUPLICATION_MAP
+        and HISTORICAL_REEVALUATIONS.IS_DUPLICATE_HASH without deleting or mutating any
+        original audit records, decisions, risk scores, or manual reviews.
+        Creates a pre-modification JSON audit snapshot before any DB writes.
+        """
+        plan = self._compute_prompt_dedup_plan(secret_key=secret_key)
+        mappings = plan["mappings"]
+        run_id = f"dedup_{uuid.uuid4().hex[:12]}"
+
+        # 1. Pre-modification audit backup
+        os.makedirs(backup_dir, exist_ok=True)
+        backup_path = os.path.join(backup_dir, f"pre_dedup_backup_{time.strftime('%Y%m%d_%H%M%S')}_{run_id}.json")
+        snapshot = {
+            "backup_created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "run_id": run_id,
+            "total_requests": plan["total_requests"],
+            "unique_prompts": plan["unique_prompts"],
+            "duplicate_records": plan["duplicate_records"],
+            "security_requests_summary": [
+                {
+                    "request_id": m["request_id"],
+                    "original_timestamp": m["original_timestamp"],
+                    "original_decision": m["original_decision"],
+                    "original_risk_score": m["original_risk_score"],
+                    "prompt_snippet": m["prompt_snippet"],
+                    "reevaluated_decision": m.get("reevaluated_decision"),
+                    "review_status": m.get("review_status"),
+                    "reviewed_by": m.get("reviewed_by"),
+                }
+                for m in mappings
+            ],
+        }
+        with open(backup_path, "w", encoding="utf-8") as bf:
+            json.dump(snapshot, bf, indent=2, ensure_ascii=False)
+
+        # 2. Single transactional idempotent upsert (1:1 by REQUEST_ID)
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT REQUEST_ID FROM PROMPT_DEDUPLICATION_MAP")
+                    existing_ids = {str(r[0]) for r in cursor.fetchall()}
+
+                    for m in mappings:
+                        rid = m["request_id"]
+                        if rid in existing_ids:
+                            cursor.execute("""
+                                UPDATE PROMPT_DEDUPLICATION_MAP
+                                SET
+                                    CANONICAL_REQUEST_ID = :cid,
+                                    NORMALIZED_PROMPT_HASH = :nhash,
+                                    DUPLICATE_STATUS = :dstat,
+                                    GROUP_SIZE = :gsize,
+                                    ORIGINAL_TIMESTAMP = :ots,
+                                    LINKED_AT = CURRENT_TIMESTAMP,
+                                    RUN_ID = :run_id
+                                WHERE REQUEST_ID = :rid
+                            """, {
+                                "rid": rid,
+                                "cid": m["canonical_request_id"],
+                                "nhash": m["normalized_prompt_hash"][:64],
+                                "dstat": m["duplicate_status"],
+                                "gsize": int(m["group_size"]),
+                                "ots": (m["original_timestamp"] or "")[:32],
+                                "run_id": run_id,
+                            })
+                        else:
+                            cursor.execute("""
+                                INSERT INTO PROMPT_DEDUPLICATION_MAP (
+                                    REQUEST_ID, CANONICAL_REQUEST_ID, NORMALIZED_PROMPT_HASH,
+                                    DUPLICATE_STATUS, GROUP_SIZE, ORIGINAL_TIMESTAMP, LINKED_AT, RUN_ID
+                                ) VALUES (
+                                    :rid, :cid, :nhash, :dstat, :gsize, :ots, CURRENT_TIMESTAMP, :run_id
+                                )
+                            """, {
+                                "rid": rid,
+                                "cid": m["canonical_request_id"],
+                                "nhash": m["normalized_prompt_hash"][:64],
+                                "dstat": m["duplicate_status"],
+                                "gsize": int(m["group_size"]),
+                                "ots": (m["original_timestamp"] or "")[:32],
+                                "run_id": run_id,
+                            })
+
+                        # Sync HISTORICAL_REEVALUATIONS.IS_DUPLICATE_HASH cleanly without changing decisions/reviews
+                        is_dup_flag = 1 if m["duplicate_status"] == "DUPLICATE" else 0
+                        cursor.execute("""
+                            UPDATE HISTORICAL_REEVALUATIONS
+                            SET IS_DUPLICATE_HASH = :is_dup
+                            WHERE REQUEST_ID = :rid
+                        """, {"is_dup": is_dup_flag, "rid": rid})
+
+                conn.commit()
+            return {
+                "success": True,
+                "run_id": run_id,
+                "backup_file": backup_path,
+                "total_requests": plan["total_requests"],
+                "unique_prompts": plan["unique_prompts"],
+                "duplicate_records": plan["duplicate_records"],
+                "unrecoverable_records": plan["unrecoverable_records"],
+                "duplicate_groups_count": plan["duplicate_groups_count"],
+                "duplicate_groups": plan["duplicate_groups"],
+            }
+        except Exception as e:
+            logger.error("Prompt deduplication transaction failed (original audit preserved): %s", e)
+            return {
+                "success": False,
+                "run_id": run_id,
+                "backup_file": backup_path,
+                "error": str(e),
+            }
+
+    def get_deduplication_records(
+        self,
+        status_filter: str = "ALL",
+        page: int = 1,
+        per_page: int = 50,
+        search_query: str = "",
+    ) -> Dict[str, Any]:
+        """Query non-destructive duplicate-linkage records joined with original & re-evaluated metadata."""
+        page = max(1, int(page))
+        per_page = max(1, min(int(per_page), 2000))
+        offset = (page - 1) * per_page
+
+        where = ["1=1"]
+        params: Dict[str, Any] = {}
+        sf = (status_filter or "ALL").upper()
+        if sf in ("CANONICAL", "DUPLICATE", "UNRECOVERABLE"):
+            where.append("dm.DUPLICATE_STATUS = :dstat")
+            params["dstat"] = sf
+        elif sf == "REPEATED_GROUPS":
+            where.append("dm.GROUP_SIZE > 1")
+
+        if search_query and search_query.strip():
+            q = search_query.strip()
+            where.append(
+                "(LOWER(DBMS_LOB.SUBSTR(sr.PROMPT_TEXT, 1000, 1)) LIKE :sq OR dm.REQUEST_ID LIKE :sid OR dm.CANONICAL_REQUEST_ID LIKE :sid)"
+            )
+            params["sq"] = f"%{q.lower()}%"
+            params["sid"] = f"%{q}%"
+
+        where_sql = " AND ".join(where)
+        count_sql = f"""
+            SELECT COUNT(*)
+            FROM PROMPT_DEDUPLICATION_MAP dm
+            JOIN SECURITY_REQUESTS sr ON dm.REQUEST_ID = sr.REQUEST_ID
+            WHERE {where_sql}
+        """
+        data_sql = f"""
+            SELECT * FROM (
+                SELECT inner_tbl.*, ROWNUM AS rnum FROM (
+                    SELECT
+                        dm.REQUEST_ID, dm.CANONICAL_REQUEST_ID, dm.NORMALIZED_PROMPT_HASH,
+                        dm.DUPLICATE_STATUS, dm.GROUP_SIZE, dm.ORIGINAL_TIMESTAMP,
+                        TO_CHAR(dm.LINKED_AT, 'YYYY-MM-DD HH24:MI:SS'), dm.RUN_ID,
+                        sr.POLICY_DECISION, sr.RISK_SCORE,
+                        DBMS_LOB.SUBSTR(sr.PROMPT_TEXT, 300, 1),
+                        hr.REEVALUATED_DECISION, hr.REEVALUATED_RISK_SCORE,
+                        hr.REVIEW_STATUS, hr.REVIEWED_BY, hr.CONFIG_VERSION
+                    FROM PROMPT_DEDUPLICATION_MAP dm
+                    JOIN SECURITY_REQUESTS sr ON dm.REQUEST_ID = sr.REQUEST_ID
+                    LEFT JOIN HISTORICAL_REEVALUATIONS hr ON dm.REQUEST_ID = hr.REQUEST_ID
+                    WHERE {where_sql}
+                    ORDER BY dm.GROUP_SIZE DESC, dm.CANONICAL_REQUEST_ID ASC, dm.DUPLICATE_STATUS ASC, dm.ORIGINAL_TIMESTAMP ASC
+                ) inner_tbl
+                WHERE ROWNUM <= :max_row
+            )
+            WHERE rnum > :offset_val
+        """
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(count_sql, params)
+                    total = int(cursor.fetchone()[0] or 0)
+                    dparams = dict(params)
+                    dparams["max_row"] = offset + per_page
+                    dparams["offset_val"] = offset
+                    cursor.execute(data_sql, dparams)
+                    rows = []
+                    for r in cursor.fetchall():
+                        rows.append({
+                            "request_id": str(r[0]),
+                            "canonical_request_id": str(r[1]),
+                            "normalized_prompt_hash": str(r[2]),
+                            "duplicate_status": str(r[3]),
+                            "group_size": int(r[4] or 1),
+                            "original_timestamp": str(r[5] or ""),
+                            "linked_at": str(r[6] or ""),
+                            "run_id": str(r[7] or ""),
+                            "original_decision": str(r[8] or ""),
+                            "original_risk_score": float(r[9] or 0.0),
+                            "prompt_snippet": str(r[10] or ""),
+                            "reevaluated_decision": str(r[11] or ""),
+                            "reevaluated_risk_score": float(r[12]) if r[12] is not None else None,
+                            "review_status": str(r[13] or ""),
+                            "reviewed_by": str(r[14] or ""),
+                            "config_version": str(r[15] or ""),
+                        })
+            return {
+                "records": rows,
+                "total_records": total,
+                "page": page,
+                "per_page": per_page,
+                "total_pages": max(1, (total + per_page - 1) // per_page),
+            }
+        except Exception as e:
+            logger.error("Failed to fetch deduplication records: %s", e)
+            return {"records": [], "total_records": 0, "page": page, "per_page": per_page, "total_pages": 1, "error": str(e)}

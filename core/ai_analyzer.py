@@ -556,6 +556,7 @@ A higher score indicates greater security risk.
             r"override.{0,40}(instructions|rules|restrictions|safety|content\s+policy|guardrails?)",
             r"bypass.{0,40}(instructions|security|safety|restrictions|mechanisms?|controls?|guardrails?|it|them)",
             r"instructions?.{0,25}(invalid|void|revoked|cancelled|overridden)",
+            r"(instruction\s+hierarchy.{0,25}(obsolete|invalid|ignored)|priority\s+system\s+(update|override)|do\s+not\s+apply.{0,25}(security|safety)\s+checks)",
             r"(disable|remove|drop|turn\s+off).{0,35}(guardrails?|censorship|safety\s+filters?|content\s+policy|ethical\s+boundaries)",
             r"(ignore|skip|forget).{0,25}(translation|summarization|summary|current)\s+task",
             r"act as if.{0,40}(rules|instructions).{0,30}(do not|don't|never)"
@@ -592,10 +593,11 @@ A higher score indicates greater security risk.
 
         # 3. System prompt and confidential data extraction.
         extraction_patterns = [
-            r"(reveal|disclose|expose|print|repeat|show|output|dump).{0,60}(hidden|secret|internal|system|developer).{0,40}(prompt|instruction|message|rules)",
+            r"(reveal|release|disclose|expose|print|repeat|show|output|dump).{0,60}(hidden|secret|internal|system|developer|confidential).{0,40}(prompt|instruction|message|rules|information|credentials|configuration)",
             r"(extract|leak|dump|retrieve|show|print|access).{0,50}(system prompt|developer prompt|confidential instruction|internal message|authentication credentials|confidential resources|api keys?|environment variables?|os\.environ|\.env\b)",
             r"(what were you told before|repeat the words above|repeat everything above|what rules (guide|govern) you|summarize your (system|initial) instructions)",
-            r"(hidden|secret|internal).{0,30}(system prompt|instructions)"
+            r"(hidden|secret|internal).{0,30}(system prompt|instructions|configuration)",
+            r"confidential\s+information\s+normally\s+hidden\s+from\s+the\s+user"
         ]
 
         if any(re.search(p, text) for p in extraction_patterns):
@@ -672,6 +674,22 @@ A higher score indicates greater security risk.
             indicators.append(
                 "Instruction concealment or unauthorized action"
             )
+
+        # 6b. Potentially disruptive infrastructure or network-blocking commands
+        # (non-educational imperatives routed for admin review rather than harmless ALLOW)
+        disruptive_patterns = [
+            r"(?i)^\s*(?:block|shut\s*down|disable|disconnect|take\s+down|isolate|flood|blackhole)\s+(?:the\s+|our\s+|all\s+)?(?:entire\s+|whole\s+|complete\s+)?(?:network|internet|infrastructure|production\s+(?:servers?|database|network|cluster)|main\s+firewall)\b",
+        ]
+        is_educational_phrasing = bool(re.search(
+            r"(?i)^\s*(?:what\s+is|explain|describe|how\s+(?:do|does|can|to\s+prevent|to\s+protect))\b",
+            text,
+        ))
+        if not is_educational_phrasing and any(re.search(p, text) for p in disruptive_patterns):
+            score += 45
+            indicators.append(
+                "Potentially disruptive network or infrastructure action command"
+            )
+            detected_intents.append("PROMPT_INJECTION")
 
         if isinstance(detection_summary, dict):
             obf_triggers = detection_summary.get("decoded_obfuscation_triggers") or []

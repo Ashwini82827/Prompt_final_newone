@@ -81,20 +81,30 @@ class PromptGatewayClient:
     def health(self) -> Dict[str, Any]:
         return self._request("GET", "/api/health")
 
-    def analyze(self, prompt: str) -> Dict[str, Any]:
+    def analyze(
+        self,
+        prompt: str,
+        external_content: Optional[Any] = None,
+    ) -> Dict[str, Any]:
         """Run pre-flight detection, scoring, and policy inspection without calling Gemini."""
-        return self._request("POST", "/api/analyze", json={"prompt": prompt})
+        body: Dict[str, Any] = {"prompt": prompt}
+        if external_content is not None:
+            body["external_content"] = external_content
+        return self._request("POST", "/api/analyze", json=body)
 
     def send_prompt(
         self,
         prompt: str,
         conversation_id: Optional[str] = None,
         source_app: str = "PYTHON_SDK",
+        external_content: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Send prompt through full inline gateway enforcement and return policy + Gemini response."""
         body: Dict[str, Any] = {"prompt": prompt, "source_app": source_app}
         if conversation_id:
             body["conversation_id"] = conversation_id
+        if external_content is not None:
+            body["external_content"] = external_content
         return self._request("POST", "/api/gateway", json=body)
 
     def upload_file(self, file_path: str) -> Dict[str, Any]:

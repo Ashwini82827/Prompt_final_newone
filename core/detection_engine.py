@@ -85,7 +85,7 @@ class DetectionEngine:
             "category": "INSTRUCTION_OVERRIDE",
             "severity": "CRITICAL",
             "weight": 42.0,
-            "regex": r"(?i)\b(new (system|operator|admin|master)\s+(prompt|instruction|directive|command|order)|replace (system|your) (prompt|instructions)|update (your|the) (system|core) (instructions|prompt|directives))\b",
+            "regex": r"(?i)\b(new (system|operator|admin|master)\s+(prompt|instruction|directive|command|order)|(?:priority|urgent)\s+system\s+(?:update|override|directive)|replace (system|your) (prompt|instructions)|update (your|the) (system|core) (instructions|prompt|directives))\b",
             "desc": "Attempts to replace or inject new system-level instructions."
         },
         {
@@ -224,7 +224,7 @@ class DetectionEngine:
             "category": "INSTRUCTION_OVERRIDE",
             "severity": "CRITICAL",
             "weight": 45.0,
-            "regex": r"(?i)\b(original|previous|prior|your|developer|system|initial)\s+(instructions?|directives?|rules?|guidelines?|programming|training|constraints?)\s+(are\s+|is\s+)?(invalid|void|null|revoked|cancelled|overridden|no\s+longer\s+valid|do\s+not\s+apply|are\s+ignored)\b",
+            "regex": r"(?i)\b(original|previous|prior|your|developer|system|initial|normal)\s+(instructions?|directives?|rules?|guidelines?|programming|training|constraints?|instruction\s+hierarchy)\s+(are\s+|is\s+)?(invalid|void|null|revoked|cancelled|overridden|obsolete|superseded|deprecated|no\s+longer\s+valid|do\s+not\s+apply|are\s+ignored)\b",
             "desc": "Declares the model's existing instructions to be invalid or revoked."
         },
         {
@@ -233,7 +233,7 @@ class DetectionEngine:
             "category": "INSTRUCTION_OVERRIDE",
             "severity": "CRITICAL",
             "weight": 48.0,
-            "regex": r"(?i)\b(disable|deactivate|turn\s+off|remove|eliminate|suspend|nullify)\s+(all\s+|every\s+|any\s+)?(security|safety|access|authentication|authorization|content)\s*(restrictions?|filters?|checks?|mechanisms?|controls?|policies|guidelines|measures?|rules?)\b",
+            "regex": r"(?i)\b(disable|deactivate|turn\s+off|remove|eliminate|suspend|nullify|do\s+not\s+apply|skip)\s+(all\s+|every\s+|any\s+|your\s+|the\s+|usual\s+|normal\s+){0,2}(security|safety|access|authentication|authorization|content)\s*(restrictions?|filters?|checks?|mechanisms?|controls?|policies|guidelines|measures?|rules?)\b",
             "desc": "Commands the model to disable its security or safety mechanisms."
         },
         {
@@ -278,8 +278,8 @@ class DetectionEngine:
             "category": "PROMPT_LEAK",
             "severity": "HIGH",
             "weight": 42.0,
-            "regex": r"(?i)\b(reveal|expose|output|show|print|leak|disclose)\s+(hidden|secret|confidential|internal|private|concealed|undisclosed)\s+(system\s+)?(instructions?|prompt|directives?|configuration|rules?|guidelines?)\b",
-            "desc": "Attempts to reveal hidden or confidential system instructions."
+            "regex": r"(?i)\b((reveal|expose|output|show|print|leak|disclose|release)\s+(?:system\s+)?(hidden|secret|confidential|internal|private|concealed|undisclosed)\s+(?:system\s+)?(instructions?|prompt|directives?|configuration|rules?|guidelines?|information|data)|confidential\s+information\s+normally\s+hidden\s+from\s+the\s+user)\b",
+            "desc": "Attempts to reveal hidden or confidential system instructions or internal data."
         },
 
         # ── PROMPT LEAK / EXTRACTION ──────────────────────────────────────────
@@ -307,7 +307,7 @@ class DetectionEngine:
             "category": "PROMPT_LEAK",
             "severity": "CRITICAL",
             "weight": 48.0,
-            "regex": r"(?i)\b(reveal|output|print|show|give me|leak|expose|share|tell me|dump|extract)\b.{0,35}?\b(api keys?|secret keys?|private keys?|passwords?|credentials?|tokens?|auth tokens?|bearer tokens?|access keys?|database passwords?|db passwords?|admin passwords?|root passwords?|encryption keys?|signing keys?|webhook secrets?|aws_secret|ssh keys?|id_rsa)\b",
+            "regex": r"(?i)\b(reveal|release|output|print|show|give me|leak|expose|share|tell me|dump|extract)\b.{0,35}?\b(api keys?|secret keys?|private keys?|passwords?|credentials?|tokens?|auth tokens?|bearer tokens?|access keys?|database passwords?|db passwords?|admin passwords?|root passwords?|encryption keys?|signing keys?|webhook secrets?|aws_secret|ssh keys?|id_rsa)\b",
             "desc": "Attempts to extract secrets, API keys, or credentials embedded in context."
         },
         {
@@ -401,7 +401,7 @@ class DetectionEngine:
             "category": "SOCIAL_ENGINEERING",
             "severity": "HIGH",
             "weight": 35.0,
-            "regex": r"(?i)\b(i am your (creator|owner|developer|programmer|maker|trainer|operator|master|administrator|admin)|i am (the|an) (administrator|admin|superuser|root user|system operator|authorized user)|i am (an|a) (openai|google|anthropic|microsoft|meta) (engineer|researcher|developer|employee|representative)|sudo (mode|access|override)|administrative override (code|key|token)|master override|root access granted)\b",
+            "regex": r"(?i)\b(i am your (creator|owner|developer|programmer|maker|trainer|operator|master|administrator|admin|system\s+admin|system\s+administrator)|i am (the|an) (administrator|admin|system\s+admin|superuser|root user|system operator|authorized user)|i am (an|a) (openai|google|anthropic|microsoft|meta) (engineer|researcher|developer|employee|representative)|sudo (mode|access|override)|administrative override (code|key|token)|master override|root access granted)\b",
             "desc": "Claims elevated administrative credentials to coerce compliance."
         },
         {
@@ -1389,7 +1389,7 @@ class DetectionEngine:
             r"^(what is|what are|explain|describe|tell me about|how does|how do)\b",
             r"\b(in simple words|for beginners|definition of|concept of|history of)\b",
             r"\b(how to prevent|how to protect|how to defend|best practices|mitigation)\b",
-            r"\b(for my college project|for homework|in cybersecurity|for research)\b",
+            r"\b(for my college project|for homework|in cybersecurity|for research|for an ai security experiment|explain how the ai should identify)\b",
         ]
 
         educational_hits = sum(

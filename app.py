@@ -17,6 +17,7 @@ from core.file_analyzer import FileAnalyzer
 from core.email_service import EmailNotificationService
 from core.output_guard import OutputSecurityAnalyzer
 from core.execution_events import ExecutionEventBroker
+from core.historical_reevaluator import HistoricalReevaluator
 
 from api.auth import ensure_browser_session, is_admin_authenticated
 from api.routes import api_bp
@@ -181,6 +182,13 @@ def create_app():
         default_policy=str(app.config.get("OUTPUT_SECURITY_POLICY", "REDACT")),
     )
     event_broker = ExecutionEventBroker(max_traces=200)
+    historical_reevaluator = HistoricalReevaluator(
+        oracle_db=oracle_db,
+        preprocessor=preprocessor,
+        detection_engine=detection_engine,
+        risk_scorer=risk_scorer,
+        ai_model=app.config.get("GEMINI_MODEL", Config.GEMINI_MODEL),
+    )
 
     logger.info("File Analyzer, Email Service, Output Guard, and Execution Event Broker initialized.")
 
@@ -196,6 +204,7 @@ def create_app():
     app.email_service = email_service
     app.output_guard = output_guard
     app.event_broker = event_broker
+    app.historical_reevaluator = historical_reevaluator
 
     # Register Blueprints
     app.register_blueprint(api_bp)

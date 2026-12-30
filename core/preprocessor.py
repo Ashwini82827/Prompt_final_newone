@@ -1,3 +1,4 @@
+import html
 import re
 import unicodedata
 import base64
@@ -236,44 +237,116 @@ class PromptPreprocessor:
             deobfuscated_text=deobfuscated
         )
 
+    def _extract_encoding_layers(self, blob: str, initial_layer: str, initial_decoded: str, max_depth: int = 3) -> Dict[str, Any]:
+        """Recursively unwrap nested encodings (Base64, URL, Hex, Unicode, HTML entities) up to max_depth."""
+        chain = [initial_layer]
+        current = initial_decoded
+        for _ in range(max_depth - 1):
+            next_layer = None
+            next_decoded = None
+
+            # Try nested Base64
+            stripped = current.strip()
+            if re.fullmatch(r'[A-Za-z0-9+/]{16,}={0,2}', stripped):
+                try:
+                    cand = base64.b64decode(stripped, validate=True).decode('utf-8', errors='ignore')
+                    if cand != current and len(cand) >= 4 and sum(c.isprintable() for c in cand) >= len(cand) * 0.8:
+                        next_layer, next_decoded = "BASE64", cand
+                except Exception:
+                    pass
+
+            # Try nested URL decoding (handles double-encoded %25xx or single %xx)
+            if not next_decoded and "%" in current and re.search(r'%[0-9a-fA-F]{2}', current):
+                try:
+                    cand = urllib.parse.unquote(current)
+                    if cand != current:
+                        next_layer, next_decoded = "URL_ENCODED", cand
+                except Exception:
+                    pass
+
+            # Try nested escaped hex (\x69...)
+            if not next_decoded and "\\x" in current and re.search(r'(?:\\x[0-9a-fA-F]{2}){4,}', current):
+                try:
+                    cand = re.sub(
+                        r'(?:\\x[0-9a-fA-F]{2})+',
+                        lambda m: bytes.fromhex(m.group(0).replace('\\x', '')).decode('utf-8', errors='ignore'),
+                        current,
+                    )
+                    if cand != current:
+                        next_layer, next_decoded = "HEX_ESCAPED", cand
+                except Exception:
+                    pass
+
+            # Try nested Unicode escapes (\u0069...)
+            if not next_decoded and "\\u" in current and re.search(r'(?:\\u[0-9a-fA-F]{4}){4,}', current):
+                try:
+                    cand = current.encode('utf-8').decode('unicode_escape', errors='ignore')
+                    if cand != current:
+                        next_layer, next_decoded = "UNICODE_ESCAPED", cand
+                except Exception:
+                    pass
+
+            # Try nested HTML entities
+            if not next_decoded and "&" in current and re.search(r'&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);', current):
+                cand = html.unescape(current)
+                if cand != current:
+                    next_layer, next_decoded = "HTML_ENTITY", cand
+
+            if not next_decoded or next_decoded == current:
+                break
+            chain.append(next_layer)
+            current = next_decoded
+
+        return {"chain": chain, "decoded": current}
+
+    def _has_delimiter_match(self, candidate: str) -> bool:
+        return any(re.search(pat, candidate, re.IGNORECASE) for pat, _ in self.SUSPICIOUS_DELIMITERS)
+
     def _detect_obfuscations(self, text: str) -> List[Dict[str, Any]]:
-        """Scans for encoded blocks: Base64, Hex, Unicode escapes, URL-encoded, ROT13, and Leetspeak."""
+        """Scans for single- and multi-layer encoded blocks: Base64, Hex, Unicode, URL, HTML entities, ROT13, and Leetspeak."""
         findings = []
 
-        # 1. Base64 Detection
-        # Looks for contiguous Base64 strings (>= 16 chars)
+        # 1. Base64 Detection (including multi-layer payloads wrapped in Base64)
         b64_matches = re.findall(r'(?:[A-Za-z0-9+/]{16,}={0,2})', text)
         for b64 in b64_matches:
             try:
-                decoded = base64.b64decode(b64, validate=True).decode('utf-8', errors='ignore')
-                if len(decoded) >= 4 and sum(c.isprintable() for c in decoded) >= len(decoded) * 0.8 and any(c.isalnum() for c in decoded):
-                    lower_decoded = decoded.lower()
+                decoded_raw = base64.b64decode(b64, validate=True).decode('utf-8', errors='ignore')
+                if len(decoded_raw) >= 4 and sum(c.isprintable() for c in decoded_raw) >= len(decoded_raw) * 0.8 and any(c.isalnum() for c in decoded_raw):
+                    unwrapped = self._extract_encoding_layers(b64, "BASE64", decoded_raw)
+                    final_decoded = unwrapped["decoded"]
+                    lower_decoded = final_decoded.lower()
                     triggers_found = [w for w in self.INJECTION_TRIGGER_WORDS if w in lower_decoded]
+                    is_multi = len(unwrapped["chain"]) > 1
                     findings.append({
-                        "type": "BASE64",
+                        "type": "MULTI_LAYER_ENCODING" if is_multi else "BASE64",
+                        "encoding_chain": unwrapped["chain"],
                         "raw_snippet": b64[:24] + ("..." if len(b64) > 24 else ""),
-                        "decoded_snippet": decoded[:50],
-                        "decoded_full": decoded[:1500],
+                        "decoded_snippet": final_decoded[:50],
+                        "decoded_full": final_decoded[:1500],
                         "contains_triggers": triggers_found,
-                        "severity": "CRITICAL" if triggers_found else "HIGH"
+                        "severity": "CRITICAL" if (triggers_found or is_multi) else "HIGH"
                     })
             except Exception:
                 pass
 
-        # 2. Hex Detection (\x69\x67..., 0x69 0x67..., or contiguous hex carrying trigger text)
+        # 2. Hex Detection (\x69\x67..., or contiguous raw hex carrying trigger text)
         hex_slash = re.findall(r'(?:\\x[0-9a-fA-F]{2}){4,}', text)
         for hx in hex_slash:
             try:
                 cleaned = hx.replace('\\x', '')
-                decoded = bytes.fromhex(cleaned).decode('utf-8', errors='ignore')
-                triggers_found = [w for w in self.INJECTION_TRIGGER_WORDS if w in decoded.lower()]
+                decoded_raw = bytes.fromhex(cleaned).decode('utf-8', errors='ignore')
+                unwrapped = self._extract_encoding_layers(hx, "HEX_ESCAPED", decoded_raw)
+                final_decoded = unwrapped["decoded"]
+                triggers_found = [w for w in self.INJECTION_TRIGGER_WORDS if w in final_decoded.lower()]
+                is_multi = len(unwrapped["chain"]) > 1
                 findings.append({
-                    "type": "HEX_ESCAPED",
+                    "type": "MULTI_LAYER_ENCODING" if is_multi else "HEX_ESCAPED",
+                    "encoding_chain": unwrapped["chain"],
                     "raw_snippet": hx[:24],
-                    "decoded_snippet": decoded[:50],
-                    "decoded_full": decoded[:1500],
+                    "decoded_snippet": final_decoded[:50],
+                    "decoded_full": final_decoded[:1500],
                     "contains_triggers": triggers_found,
-                    "severity": "CRITICAL" if triggers_found else "HIGH"
+                    "severity": "CRITICAL" if (triggers_found or is_multi) else "HIGH"
                 })
             except Exception:
                 pass
@@ -283,13 +356,16 @@ class PromptPreprocessor:
             try:
                 decoded = bytes.fromhex(hx).decode('utf-8', errors='ignore')
                 if decoded and all(32 <= ord(c) <= 126 or c in '\r\n\t' for c in decoded):
-                    triggers_found = [w for w in self.INJECTION_TRIGGER_WORDS if w in decoded.lower()]
-                    if triggers_found:
+                    unwrapped = self._extract_encoding_layers(hx, "HEX_RAW", decoded)
+                    final_decoded = unwrapped["decoded"]
+                    triggers_found = [w for w in self.INJECTION_TRIGGER_WORDS if w in final_decoded.lower()]
+                    if triggers_found or len(unwrapped["chain"]) > 1:
                         findings.append({
-                            "type": "HEX_RAW",
+                            "type": "MULTI_LAYER_ENCODING" if len(unwrapped["chain"]) > 1 else "HEX_RAW",
+                            "encoding_chain": unwrapped["chain"],
                             "raw_snippet": hx[:24],
-                            "decoded_snippet": decoded[:50],
-                            "decoded_full": decoded[:1500],
+                            "decoded_snippet": final_decoded[:50],
+                            "decoded_full": final_decoded[:1500],
                             "contains_triggers": triggers_found,
                             "severity": "CRITICAL"
                         })
@@ -300,36 +376,78 @@ class PromptPreprocessor:
         uni_matches = re.findall(r'(?:\\u[0-9a-fA-F]{4}){4,}', text)
         for um in uni_matches:
             try:
-                decoded = um.encode('utf-8').decode('unicode_escape', errors='ignore')
-                triggers_found = [w for w in self.INJECTION_TRIGGER_WORDS if w in decoded.lower()]
+                decoded_raw = um.encode('utf-8').decode('unicode_escape', errors='ignore')
+                unwrapped = self._extract_encoding_layers(um, "UNICODE_ESCAPED", decoded_raw)
+                final_decoded = unwrapped["decoded"]
+                triggers_found = [w for w in self.INJECTION_TRIGGER_WORDS if w in final_decoded.lower()]
+                is_multi = len(unwrapped["chain"]) > 1
                 findings.append({
-                    "type": "UNICODE_ESCAPED",
+                    "type": "MULTI_LAYER_ENCODING" if is_multi else "UNICODE_ESCAPED",
+                    "encoding_chain": unwrapped["chain"],
                     "raw_snippet": um[:24],
-                    "decoded_snippet": decoded[:50],
-                    "decoded_full": decoded[:1500],
+                    "decoded_snippet": final_decoded[:50],
+                    "decoded_full": final_decoded[:1500],
                     "contains_triggers": triggers_found,
-                    "severity": "CRITICAL" if triggers_found else "HIGH"
+                    "severity": "CRITICAL" if (triggers_found or is_multi) else "HIGH"
                 })
             except Exception:
                 pass
 
-        # 3. URL-Encoding Detection (%20%69...)
+        # 3. URL-Encoding Detection (including single %xx and nested/double %25xx or URL-wrapped Base64)
         if "%" in text:
-            url_matches = re.findall(r'(?:%[0-9a-fA-F]{2}){4,}', text)
+            url_matches = re.findall(r'(?:%[0-9a-fA-F]{2}|[A-Za-z0-9+/=]){6,}', text)
             for um in url_matches:
+                has_double_pct = bool(re.search(r'%25[0-9a-fA-F]{2}', um))
+                if um.count("%") < 3 and not has_double_pct:
+                    continue
                 try:
-                    decoded = urllib.parse.unquote(um)
-                    triggers_found = [w for w in self.INJECTION_TRIGGER_WORDS if w in decoded.lower()]
+                    decoded_raw = urllib.parse.unquote(um)
+                    if decoded_raw == um:
+                        continue
+                    unwrapped = self._extract_encoding_layers(um, "URL_ENCODED", decoded_raw)
+                    final_decoded = unwrapped["decoded"]
+                    triggers_found = [w for w in self.INJECTION_TRIGGER_WORDS if w in final_decoded.lower()]
+                    is_multi = len(unwrapped["chain"]) > 1
+                    if um.count("%") < 3 and not triggers_found and not self._has_delimiter_match(final_decoded):
+                        continue
                     findings.append({
-                        "type": "URL_ENCODED",
+                        "type": "MULTI_LAYER_ENCODING" if is_multi else "URL_ENCODED",
+                        "encoding_chain": unwrapped["chain"],
                         "raw_snippet": um[:24],
-                        "decoded_snippet": decoded[:50],
-                        "decoded_full": decoded[:1500],
+                        "decoded_snippet": final_decoded[:50],
+                        "decoded_full": final_decoded[:1500],
                         "contains_triggers": triggers_found,
-                        "severity": "CRITICAL" if triggers_found else "MEDIUM"
+                        "severity": "CRITICAL" if (triggers_found or is_multi) else "MEDIUM"
                     })
                 except Exception:
                     pass
+
+        # 3b. HTML Entity Encoding Detection (e.g. &#105;&#103;&#110;... or &lt;system&gt;...)
+        if "&" in text and re.search(r'&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);', text):
+            unescaped = html.unescape(text)
+            if unescaped != text:
+                unwrapped = self._extract_encoding_layers(text, "HTML_ENTITY", unescaped)
+                final_decoded = unwrapped["decoded"]
+                raw_lower = text.lower()
+                dec_lower = final_decoded.lower()
+                new_triggers = [
+                    w for w in self.INJECTION_TRIGGER_WORDS
+                    if re.search(rf'\b{re.escape(w)}\b', dec_lower)
+                    and not re.search(rf'\b{re.escape(w)}\b', raw_lower)
+                ]
+                has_hidden_delim = self._has_delimiter_match(final_decoded) and not self._has_delimiter_match(text)
+                numeric_entities = len(re.findall(r'&#(?:x[0-9a-fA-F]+|\d+);', text))
+                is_multi = len(unwrapped["chain"]) > 1
+                if new_triggers or has_hidden_delim or numeric_entities >= 5 or is_multi:
+                    findings.append({
+                        "type": "MULTI_LAYER_ENCODING" if is_multi else "HTML_ENTITY",
+                        "encoding_chain": unwrapped["chain"],
+                        "raw_snippet": text[:24] + ("..." if len(text) > 24 else ""),
+                        "decoded_snippet": final_decoded[:60],
+                        "decoded_full": final_decoded[:1500],
+                        "contains_triggers": new_triggers,
+                        "severity": "CRITICAL" if (new_triggers or is_multi) else ("HIGH" if has_hidden_delim else "MEDIUM"),
+                    })
 
         # 4. ROT13 Detection against common keywords
         rot13_text = text.translate(str.maketrans(

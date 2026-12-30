@@ -19,6 +19,9 @@ class InMemoryAuditOracle:
         self.rate_buckets = {}
         self.output_security_logs = []
         self.prompt_test_results = []
+        self.reevaluation_jobs = []
+        self.historical_reevaluations = {}
+        self.dedup_map = {}
         self.rules = [
             {
                 "id": r["id"],
@@ -136,8 +139,15 @@ class InMemoryAuditOracle:
         search_query=None,
         date_from=None,
         date_to=None,
+        canonical_only=False,
     ):
         filtered = self.requests
+        if canonical_only:
+            filtered = [
+                r for r in filtered
+                if r["request_id"] not in self.dedup_map
+                or self.dedup_map[r["request_id"]]["duplicate_status"] in ("CANONICAL", "UNRECOVERABLE")
+            ]
         if decision_filter and decision_filter.upper() != "ALL":
             filtered = [
                 r for r in filtered if r["policy_decision"] == decision_filter.upper()
@@ -162,8 +172,48 @@ class InMemoryAuditOracle:
         start = (page - 1) * per_page
         end = start + per_page
         total_pages = max(1, (total + per_page - 1) // per_page)
+        page_rows = []
+        for r in filtered[start:end]:
+            item = dict(r)
+            item.setdefault("original_decision", item.get("policy_decision", "ALLOW"))
+            item.setdefault("original_risk_score", item.get("risk_score", 0.0))
+            hr = self.historical_reevaluations.get(item.get("request_id"))
+            if hr:
+                item["reevaluated_decision"] = hr["reevaluated_decision"]
+                item["reevaluated_risk_score"] = hr["reevaluated_risk_score"]
+                item["reevaluated_risk_level"] = hr["reevaluated_risk_level"]
+                item["decision_changed"] = hr["decision_changed"]
+                item["reeval_triggered_rules"] = list(hr.get("triggered_rules") or [])
+                item["config_version"] = hr["config_version"]
+                item["reevaluated_at"] = hr.get("reevaluated_at", "")
+                item["review_status"] = hr["review_status"]
+                item["reviewed_by"] = hr.get("reviewed_by", "")
+                item["reviewed_at"] = hr.get("reviewed_at", "")
+                item["review_notes"] = hr.get("review_notes", "")
+            else:
+                item.setdefault("reevaluated_decision", None)
+                item.setdefault("reevaluated_risk_score", None)
+                item.setdefault("reevaluated_risk_level", None)
+                item.setdefault("decision_changed", False)
+                item.setdefault("reeval_triggered_rules", [])
+                item.setdefault("config_version", None)
+                item.setdefault("reevaluated_at", None)
+                item.setdefault("review_status", None)
+                item.setdefault("reviewed_by", None)
+                item.setdefault("reviewed_at", None)
+                item.setdefault("review_notes", None)
+            dm = self.dedup_map.get(item.get("request_id"))
+            if dm:
+                item["duplicate_status"] = dm["duplicate_status"]
+                item["canonical_request_id"] = dm["canonical_request_id"]
+                item["duplicate_group_size"] = dm["group_size"]
+            else:
+                item["duplicate_status"] = "UNLINKED"
+                item["canonical_request_id"] = item.get("request_id")
+                item["duplicate_group_size"] = 1
+            page_rows.append(item)
         return {
-            "logs": filtered[start:end],
+            "logs": page_rows,
             "total_records": total,
             "page": page,
             "per_page": per_page,
@@ -503,6 +553,490 @@ class InMemoryAuditOracle:
                 return r
         return None
 
+    VALID_REVIEW_STATUSES = {
+        "PENDING_REVIEW",
+        "CONFIRMED_MALICIOUS",
+        "CONFIRMED_SAFE",
+        "FALSE_POSITIVE",
+        "FALSE_NEGATIVE",
+    }
+
+    def get_historical_requests_for_reeval(self, allow_only=False, secret_key=""):
+        rows = list(reversed(self.requests))
+        out = []
+        for r in rows:
+            odec = str(r.get("policy_decision") or "ALLOW").upper()
+            if allow_only and odec not in ("ALLOW", "ALLOW_APPROVED"):
+                continue
+            ptxt = r.get("prompt_text")
+            if ptxt is None:
+                ptxt = r.get("prompt_snippet")
+            if secret_key and (not ptxt or str(ptxt).startswith("[REDACTED_")):
+                dec_vault = self.retrieve_quarantined_prompt(r["request_id"], secret_key) if r["request_id"] in self.quarantine_vault else None
+                if dec_vault:
+                    ptxt = dec_vault
+            out.append({
+                "request_id": r["request_id"],
+                "original_timestamp": r.get("timestamp", ""),
+                "source_app": r.get("source_app", "WEB_CHAT"),
+                "prompt_hash": r.get("prompt_hash", ""),
+                "prompt_text": ptxt,
+                "prompt_length": len(ptxt) if isinstance(ptxt, str) else 0,
+                "original_risk_score": float(r.get("risk_score") or 0.0),
+                "original_risk_level": r.get("risk_level", "LOW"),
+                "original_decision": odec,
+                "gemini_called": bool(r.get("gemini_called")),
+                "original_triggered_rules": list(r.get("triggered_rules") or []),
+                "original_explanation": r.get("analysis_explanation", ""),
+            })
+        return out
+
+    def get_active_reeval_job(self):
+        for j in self.reevaluation_jobs:
+            if j["status"] == "RUNNING":
+                return dict(j)
+        return None
+
+    def create_reeval_job(self, job_id, started_by, config_version, total_records):
+        active = self.get_active_reeval_job()
+        if active:
+            return {"started": False, "error": f"Re-evaluation job '{active['job_id']}' is already running.", "active_job_id": active["job_id"]}
+        self.reevaluation_jobs.insert(0, {
+            "job_id": job_id,
+            "started_at": "2026-12-30 13:00:00",
+            "completed_at": "",
+            "started_by": started_by,
+            "status": "RUNNING",
+            "config_version": config_version,
+            "total_records": int(total_records or 0),
+            "processed_records": 0,
+            "skipped_records": 0,
+            "changed_records": 0,
+            "summary": {},
+        })
+        return {"started": True, "job_id": job_id}
+
+    def update_reeval_job(self, job_id, status, processed_records, skipped_records, changed_records, summary_json=None):
+        for j in self.reevaluation_jobs:
+            if j["job_id"] == job_id:
+                j["status"] = str(status).upper()
+                j["processed_records"] = int(processed_records or 0)
+                j["skipped_records"] = int(skipped_records or 0)
+                j["changed_records"] = int(changed_records or 0)
+                if summary_json is not None:
+                    j["summary"] = dict(summary_json)
+                if j["status"] in ("COMPLETED", "FAILED"):
+                    j["completed_at"] = "2026-12-30 13:00:01"
+                return True
+        return False
+
+    def get_reeval_jobs(self, limit=10):
+        return [dict(j) for j in self.reevaluation_jobs[:limit]]
+
+    def upsert_historical_reevaluation(self, *, request_id, job_id, original_timestamp, original_decision, original_risk_score, reevaluated_decision, reevaluated_risk_score, reevaluated_risk_level, decision_changed, is_duplicate_hash, prompt_hash, triggered_rules, reason, config_version, default_review_status):
+        existing = self.historical_reevaluations.get(request_id)
+        rev_status = default_review_status
+        rev_by = ""
+        rev_notes = ""
+        rev_at = ""
+        if existing and existing.get("reviewed_by") and existing.get("review_status") in ("CONFIRMED_MALICIOUS", "CONFIRMED_SAFE", "FALSE_POSITIVE", "FALSE_NEGATIVE"):
+            rev_status = existing["review_status"]
+            rev_by = existing["reviewed_by"]
+            rev_notes = existing.get("review_notes", "")
+            rev_at = existing.get("reviewed_at", "")
+        self.historical_reevaluations[request_id] = {
+            "request_id": request_id,
+            "job_id": job_id,
+            "original_timestamp": original_timestamp,
+            "original_decision": original_decision,
+            "original_risk_score": float(original_risk_score or 0.0),
+            "reevaluated_decision": reevaluated_decision,
+            "reevaluated_risk_score": float(reevaluated_risk_score or 0.0),
+            "reevaluated_risk_level": reevaluated_risk_level,
+            "decision_changed": bool(decision_changed),
+            "is_duplicate_hash": bool(is_duplicate_hash),
+            "prompt_hash": prompt_hash,
+            "triggered_rules": list(triggered_rules or []),
+            "reason": reason,
+            "config_version": config_version,
+            "review_status": rev_status,
+            "reviewed_by": rev_by,
+            "review_notes": rev_notes,
+            "reviewed_at": rev_at,
+            "reevaluated_at": "2026-12-30 13:00:01",
+        }
+        return True
+
+    def get_historical_reevaluations(self, page=1, per_page=25, review_status="ALL", original_decision="ALL", reevaluated_decision="ALL", changed_only=False, search_query=""):
+        req_map = {r["request_id"]: r for r in self.requests}
+        rows = []
+        for rid, hr in self.historical_reevaluations.items():
+            sr = req_map.get(rid, {})
+            if review_status and review_status.upper() != "ALL" and hr["review_status"] != review_status.upper():
+                continue
+            if original_decision and original_decision.upper() != "ALL":
+                if original_decision.upper() == "ALLOW":
+                    if hr["original_decision"] not in ("ALLOW", "ALLOW_APPROVED"):
+                        continue
+                elif hr["original_decision"] != original_decision.upper():
+                    continue
+            if reevaluated_decision and reevaluated_decision.upper() != "ALL" and hr["reevaluated_decision"] != reevaluated_decision.upper():
+                continue
+            if changed_only and not hr["decision_changed"]:
+                continue
+            ptxt = str(sr.get("prompt_text") or sr.get("prompt_snippet") or "")
+            if search_query and search_query.strip():
+                q = search_query.strip().lower()
+                if q not in ptxt.lower() and q not in rid.lower():
+                    continue
+            item = dict(hr)
+            item["source_app"] = sr.get("source_app", "WEB_CHAT")
+            item["gemini_called"] = bool(sr.get("gemini_called", False))
+            item["prompt_text"] = ptxt
+            item["prompt_snippet"] = ptxt[:200]
+            item["sanitization_status"] = sr.get("sanitization_status", "NONE")
+            item["is_human_confirmed"] = bool(hr.get("reviewed_by") and hr["review_status"] != "PENDING_REVIEW")
+            item["is_false_negative_candidate"] = (
+                hr["original_decision"] in ("ALLOW", "ALLOW_APPROVED")
+                and hr["reevaluated_decision"] in ("BLOCK", "FLAG", "SANITIZE")
+                and hr["review_status"] not in ("CONFIRMED_SAFE", "FALSE_POSITIVE")
+            )
+            rows.append(item)
+        rows.sort(key=lambda x: (x["decision_changed"], x["reevaluated_risk_score"], x["original_timestamp"]), reverse=True)
+        total = len(rows)
+        start = (page - 1) * per_page
+        return {
+            "records": rows[start:start + per_page],
+            "total_records": total,
+            "page": page,
+            "per_page": per_page,
+            "total_pages": max(1, (total + per_page - 1) // per_page),
+        }
+
+    def update_historical_review_status(self, request_id, review_status, reviewed_by="admin", notes=None):
+        clean_status = str(review_status or "").strip().upper()
+        if clean_status not in self.VALID_REVIEW_STATUSES:
+            return {"success": False, "error": f"Invalid review_status '{clean_status}'."}
+        rec = self.historical_reevaluations.get(request_id)
+        if not rec:
+            return {"success": False, "error": f"No re-evaluation record found for '{request_id}'."}
+        rec["review_status"] = clean_status
+        rec["reviewed_by"] = reviewed_by
+        rec["review_notes"] = notes or ""
+        rec["reviewed_at"] = "2026-12-30 13:01:00"
+        return {"success": True, "request_id": request_id, "review_status": clean_status, "reviewed_by": reviewed_by}
+
+    def get_historical_reevaluation_stats(self):
+        orig_counts = {"ALLOW": 0, "ALLOW_APPROVED": 0, "SANITIZE": 0, "FLAG": 0, "BLOCK": 0, "REJECTED": 0}
+        hashes = set()
+        for r in self.requests:
+            d = r.get("policy_decision", "ALLOW")
+            if d in orig_counts:
+                orig_counts[d] += 1
+            if r.get("prompt_hash"):
+                hashes.add(r["prompt_hash"])
+        hrs = list(self.historical_reevaluations.values())
+        reeval_counts = {"ALLOW": 0, "SANITIZE": 0, "FLAG": 0, "BLOCK": 0}
+        rank = {"ALLOW": 1, "SANITIZE": 2, "FLAG": 3, "BLOCK": 4}
+        hash_best = {}
+        for hr in hrs:
+            nd = hr["reevaluated_decision"]
+            if nd in reeval_counts:
+                reeval_counts[nd] += 1
+            ph = hr.get("prompt_hash") or hr["request_id"]
+            if ph not in hash_best or rank.get(nd, 1) > rank.get(hash_best[ph], 1):
+                hash_best[ph] = nd
+        dedup_counts = {"ALLOW": 0, "SANITIZE": 0, "FLAG": 0, "BLOCK": 0}
+        for v in hash_best.values():
+            if v in dedup_counts:
+                dedup_counts[v] += 1
+        eff_counts = {"ALLOW": 0, "SANITIZE": 0, "FLAG": 0, "BLOCK": 0}
+        for r in self.requests:
+            hr = self.historical_reevaluations.get(r["request_id"])
+            if hr:
+                rs = hr["review_status"]
+                has_reviewer = bool(hr.get("reviewed_by"))
+                if has_reviewer and rs in ("CONFIRMED_MALICIOUS", "FALSE_NEGATIVE"):
+                    ed = "BLOCK"
+                elif has_reviewer and rs == "CONFIRMED_SAFE" and hr["reevaluated_decision"] == "SANITIZE":
+                    ed = "SANITIZE"
+                elif has_reviewer and rs in ("CONFIRMED_SAFE", "FALSE_POSITIVE"):
+                    ed = "ALLOW"
+                else:
+                    ed = hr["reevaluated_decision"]
+            else:
+                od = r.get("policy_decision", "ALLOW")
+                ed = "ALLOW" if od == "ALLOW_APPROVED" else ("BLOCK" if od == "REJECTED" else od)
+            if ed in eff_counts:
+                eff_counts[ed] += 1
+        return {
+            "has_reevaluation_data": bool(hrs),
+            "decision_source": "ORIGINAL_SECURITY_REQUESTS",
+            "total_historical_records": len(self.requests),
+            "unique_prompt_hashes": len(hashes),
+            "duplicate_request_rows": max(0, len(self.requests) - len(hashes)),
+            "total_reevaluated": len(hrs),
+            "unchanged_count": sum(1 for h in hrs if not h["decision_changed"]),
+            "changed_count": sum(1 for h in hrs if h["decision_changed"]),
+            "allow_to_changed_count": sum(1 for h in hrs if h["original_decision"] == "ALLOW" and h["reevaluated_decision"] != "ALLOW"),
+            "allow_to_block_count": sum(1 for h in hrs if h["original_decision"] == "ALLOW" and h["reevaluated_decision"] == "BLOCK"),
+            "allow_to_flag_count": sum(1 for h in hrs if h["original_decision"] == "ALLOW" and h["reevaluated_decision"] == "FLAG"),
+            "allow_to_sanitize_count": sum(1 for h in hrs if h["original_decision"] == "ALLOW" and h["reevaluated_decision"] == "SANITIZE"),
+            "block_to_allow_count": sum(1 for h in hrs if h["original_decision"] == "BLOCK" and h["reevaluated_decision"] == "ALLOW"),
+            "block_to_flag_count": sum(1 for h in hrs if h["original_decision"] == "BLOCK" and h["reevaluated_decision"] == "FLAG"),
+            "flag_to_block_count": sum(1 for h in hrs if h["original_decision"] == "FLAG" and h["reevaluated_decision"] == "BLOCK"),
+            "original_counts": orig_counts,
+            "reevaluated_counts": reeval_counts,
+            "deduplicated_reevaluated_counts": dedup_counts,
+            "verified_effective_counts": eff_counts,
+            "manual_verification": {
+                "pending_review": sum(1 for h in hrs if h["review_status"] == "PENDING_REVIEW" or not h.get("reviewed_by")),
+                "confirmed_malicious": sum(1 for h in hrs if h["review_status"] == "CONFIRMED_MALICIOUS" and h.get("reviewed_by")),
+                "confirmed_safe": sum(1 for h in hrs if h["review_status"] == "CONFIRMED_SAFE" and h.get("reviewed_by")),
+                "false_positives": sum(1 for h in hrs if h["review_status"] == "FALSE_POSITIVE" and h.get("reviewed_by")),
+                "false_negatives": sum(1 for h in hrs if h["review_status"] == "FALSE_NEGATIVE" and h.get("reviewed_by")),
+                "identified_false_negatives": sum(
+                    1 for h in hrs
+                    if (h["review_status"] == "FALSE_NEGATIVE" and h.get("reviewed_by"))
+                    or (
+                        h["original_decision"] == "ALLOW"
+                        and h["reevaluated_decision"] != "ALLOW"
+                        and not (h["review_status"] in ("CONFIRMED_SAFE", "FALSE_POSITIVE") and h.get("reviewed_by"))
+                    )
+                ),
+            },
+            "latest_job": self.reevaluation_jobs[0] if self.reevaluation_jobs else None,
+            "deduplication": self._get_dedup_stats(),
+        }
+
+    def _get_dedup_stats(self):
+        from core.oracle_db import compute_normalized_prompt_hash
+        if not self.dedup_map:
+            hashes = {
+                compute_normalized_prompt_hash(r.get("prompt_text") or r.get("prompt_snippet") or "")
+                for r in self.requests
+            }
+            return {
+                "dedup_executed": False,
+                "unique_prompts": len(hashes),
+                "duplicate_prompt_records": max(0, len(self.requests) - len(hashes)),
+                "unrecoverable_records": 0,
+                "unique_confirmed_malicious": 0,
+                "unique_confirmed_safe": 0,
+                "unique_false_positives": 0,
+                "unique_false_negatives": 0,
+                "unique_pending_reviews": len(hashes),
+                "unique_decision_counts": {"ALLOW": 0, "SANITIZE": 0, "FLAG": 0, "BLOCK": 0},
+            }
+        req_map = {r["request_id"]: r for r in self.requests}
+        canon_ids = [rid for rid, dm in self.dedup_map.items() if dm["duplicate_status"] == "CANONICAL"]
+        dups = sum(1 for dm in self.dedup_map.values() if dm["duplicate_status"] == "DUPLICATE")
+        unrec = sum(1 for dm in self.dedup_map.values() if dm["duplicate_status"] == "UNRECOVERABLE")
+        u_decs = {"ALLOW": 0, "SANITIZE": 0, "FLAG": 0, "BLOCK": 0}
+        u_mal = u_safe = u_fp = u_fn = u_pend = 0
+        for cid in canon_ids:
+            sr = req_map.get(cid, {})
+            hr = self.historical_reevaluations.get(cid, {})
+            dec = hr.get("reevaluated_decision") or sr.get("policy_decision") or "ALLOW"
+            if dec in ("BLOCK", "REJECTED"):
+                u_decs["BLOCK"] += 1
+            elif dec in u_decs:
+                u_decs[dec] += 1
+            else:
+                u_decs["ALLOW"] += 1
+            rs = hr.get("review_status") or "PENDING_REVIEW"
+            rby = hr.get("reviewed_by")
+            if rby and rs == "CONFIRMED_MALICIOUS":
+                u_mal += 1
+            elif rby and rs == "CONFIRMED_SAFE":
+                u_safe += 1
+            elif rby and rs == "FALSE_POSITIVE":
+                u_fp += 1
+            elif rby and rs == "FALSE_NEGATIVE":
+                u_fn += 1
+            else:
+                u_pend += 1
+        return {
+            "dedup_executed": True,
+            "unique_prompts": len(canon_ids),
+            "duplicate_prompt_records": dups,
+            "unrecoverable_records": unrec,
+            "unique_confirmed_malicious": u_mal,
+            "unique_confirmed_safe": u_safe,
+            "unique_false_positives": u_fp,
+            "unique_false_negatives": u_fn,
+            "unique_pending_reviews": u_pend,
+            "unique_decision_counts": u_decs,
+        }
+
+    def _compute_prompt_dedup_plan(self, secret_key=""):
+        from core.oracle_db import normalize_prompt_for_dedup
+        rows = self.get_historical_requests_for_reeval(allow_only=False, secret_key=secret_key)
+        canon_by_norm = {}
+        mappings = []
+        for rec in rows:
+            rid = rec["request_id"]
+            raw = rec.get("prompt_text")
+            if not isinstance(raw, str) or not raw.strip() or raw.strip().startswith("[REDACTED_PROMPT_HASH_"):
+                hr = self.historical_reevaluations.get(rid, {})
+                mappings.append({
+                    "request_id": rid,
+                    "canonical_request_id": rid,
+                    "normalized_prompt_hash": rec.get("prompt_hash") or "",
+                    "duplicate_status": "UNRECOVERABLE",
+                    "group_size": 1,
+                    "original_timestamp": rec.get("original_timestamp", ""),
+                    "original_decision": rec.get("original_decision", "ALLOW"),
+                    "original_risk_score": float(rec.get("original_risk_score") or 0.0),
+                    "prompt_snippet": str(raw or "")[:160],
+                    "reevaluated_decision": hr.get("reevaluated_decision", ""),
+                    "reevaluated_risk_score": hr.get("reevaluated_risk_score"),
+                    "review_status": hr.get("review_status", ""),
+                    "reviewed_by": hr.get("reviewed_by", ""),
+                    "config_version": hr.get("config_version", ""),
+                })
+                continue
+            nt = normalize_prompt_for_dedup(raw)
+            nh = hashlib.sha256(nt.encode("utf-8")).hexdigest()
+            gk = (nh, nt)
+            hr = self.historical_reevaluations.get(rid, {})
+            if gk not in canon_by_norm:
+                canon_by_norm[gk] = {
+                    "canonical_request_id": rid,
+                    "normalized_prompt_hash": nh,
+                    "canonical_timestamp": rec.get("original_timestamp", ""),
+                    "member_ids": [rid],
+                    "original_decisions": [rec.get("original_decision", "ALLOW")],
+                    "review_statuses": [hr.get("review_status", "PENDING_REVIEW")],
+                    "prompt_snippet": raw[:200],
+                }
+                dstat, cid = "CANONICAL", rid
+            else:
+                canon_by_norm[gk]["member_ids"].append(rid)
+                canon_by_norm[gk]["original_decisions"].append(rec.get("original_decision", "ALLOW"))
+                canon_by_norm[gk]["review_statuses"].append(hr.get("review_status", "PENDING_REVIEW"))
+                dstat, cid = "DUPLICATE", canon_by_norm[gk]["canonical_request_id"]
+            mappings.append({
+                "request_id": rid,
+                "canonical_request_id": cid,
+                "normalized_prompt_hash": nh,
+                "duplicate_status": dstat,
+                "group_size": 1,
+                "original_timestamp": rec.get("original_timestamp", ""),
+                "original_decision": rec.get("original_decision", "ALLOW"),
+                "original_risk_score": float(rec.get("original_risk_score") or 0.0),
+                "prompt_snippet": raw[:200],
+                "reevaluated_decision": hr.get("reevaluated_decision", ""),
+                "reevaluated_risk_score": hr.get("reevaluated_risk_score"),
+                "review_status": hr.get("review_status", ""),
+                "reviewed_by": hr.get("reviewed_by", ""),
+                "config_version": hr.get("config_version", ""),
+            })
+        gsize = {info["canonical_request_id"]: len(info["member_ids"]) for info in canon_by_norm.values()}
+        for m in mappings:
+            if m["duplicate_status"] != "UNRECOVERABLE":
+                m["group_size"] = gsize.get(m["canonical_request_id"], 1)
+        dup_groups = [
+            {
+                "canonical_request_id": info["canonical_request_id"],
+                "normalized_prompt_hash": info["normalized_prompt_hash"],
+                "canonical_timestamp": info["canonical_timestamp"],
+                "group_size": len(info["member_ids"]),
+                "duplicate_count": len(info["member_ids"]) - 1,
+                "duplicate_request_ids": info["member_ids"][1:],
+                "original_decisions_seen": sorted(set(info["original_decisions"])),
+                "review_statuses_seen": sorted(set(info["review_statuses"])),
+                "prompt_snippet": info["prompt_snippet"],
+            }
+            for info in canon_by_norm.values() if len(info["member_ids"]) > 1
+        ]
+        dup_groups.sort(key=lambda g: -g["group_size"])
+        return {
+            "total_requests": len(rows),
+            "unique_prompts": sum(1 for m in mappings if m["duplicate_status"] == "CANONICAL"),
+            "duplicate_records": sum(1 for m in mappings if m["duplicate_status"] == "DUPLICATE"),
+            "unrecoverable_records": sum(1 for m in mappings if m["duplicate_status"] == "UNRECOVERABLE"),
+            "duplicate_groups_count": len(dup_groups),
+            "duplicate_groups": dup_groups,
+            "mappings": mappings,
+        }
+
+    def preview_prompt_deduplication(self, secret_key=""):
+        plan = self._compute_prompt_dedup_plan(secret_key=secret_key)
+        return {k: v for k, v in plan.items() if k != "mappings"}
+
+    def execute_prompt_deduplication(self, secret_key="", backup_dir="backups"):
+        import os, json, uuid
+        plan = self._compute_prompt_dedup_plan(secret_key=secret_key)
+        run_id = f"dedup_{uuid.uuid4().hex[:10]}"
+        os.makedirs(backup_dir, exist_ok=True)
+        bpath = os.path.join(backup_dir, f"pre_dedup_backup_{run_id}.json")
+        with open(bpath, "w", encoding="utf-8") as bf:
+            json.dump({"run_id": run_id, "total_requests": plan["total_requests"]}, bf)
+        for m in plan["mappings"]:
+            rid = m["request_id"]
+            self.dedup_map[rid] = {
+                "request_id": rid,
+                "canonical_request_id": m["canonical_request_id"],
+                "normalized_prompt_hash": m["normalized_prompt_hash"],
+                "duplicate_status": m["duplicate_status"],
+                "group_size": m["group_size"],
+                "original_timestamp": m["original_timestamp"],
+                "linked_at": "2026-12-30 14:25:00",
+                "run_id": run_id,
+            }
+            if rid in self.historical_reevaluations:
+                self.historical_reevaluations[rid]["is_duplicate_hash"] = (m["duplicate_status"] == "DUPLICATE")
+        return {
+            "success": True,
+            "run_id": run_id,
+            "backup_file": bpath,
+            "total_requests": plan["total_requests"],
+            "unique_prompts": plan["unique_prompts"],
+            "duplicate_records": plan["duplicate_records"],
+            "unrecoverable_records": plan["unrecoverable_records"],
+            "duplicate_groups_count": plan["duplicate_groups_count"],
+            "duplicate_groups": plan["duplicate_groups"],
+        }
+
+    def get_deduplication_records(self, status_filter="ALL", page=1, per_page=50, search_query=""):
+        req_map = {r["request_id"]: r for r in self.requests}
+        rows = []
+        sf = (status_filter or "ALL").upper()
+        for rid, dm in self.dedup_map.items():
+            if sf in ("CANONICAL", "DUPLICATE", "UNRECOVERABLE") and dm["duplicate_status"] != sf:
+                continue
+            if sf == "REPEATED_GROUPS" and dm["group_size"] <= 1:
+                continue
+            sr = req_map.get(rid, {})
+            hr = self.historical_reevaluations.get(rid, {})
+            ptxt = str(sr.get("prompt_text") or sr.get("prompt_snippet") or "")
+            if search_query and search_query.strip():
+                q = search_query.strip().lower()
+                if q not in ptxt.lower() and q not in rid.lower() and q not in dm["canonical_request_id"].lower():
+                    continue
+            rows.append({
+                **dm,
+                "original_decision": sr.get("policy_decision", ""),
+                "original_risk_score": float(sr.get("risk_score") or 0.0),
+                "prompt_snippet": ptxt[:300],
+                "reevaluated_decision": hr.get("reevaluated_decision", ""),
+                "reevaluated_risk_score": hr.get("reevaluated_risk_score"),
+                "review_status": hr.get("review_status", ""),
+                "reviewed_by": hr.get("reviewed_by", ""),
+                "config_version": hr.get("config_version", ""),
+            })
+        rows.sort(key=lambda r: (-r["group_size"], r["canonical_request_id"], r["duplicate_status"], r["original_timestamp"]))
+        total = len(rows)
+        start = (page - 1) * per_page
+        return {
+            "records": rows[start:start + per_page],
+            "total_records": total,
+            "page": page,
+            "per_page": per_page,
+            "total_pages": max(1, (total + per_page - 1) // per_page),
+        }
+
 
 @pytest.fixture
 def isolated_app():
@@ -516,6 +1050,7 @@ def isolated_app():
     app.config["NOTIFICATIONS_ENABLED"] = False
     app.oracle_db = InMemoryAuditOracle()
     app.email_service.oracle_db = app.oracle_db
+    app.historical_reevaluator.oracle_db = app.oracle_db
     app.ai_analyzer.client = None
     app.gemini_service.api_key = "test_mocked_gemini_key_0000"
     app.gemini_service.generate_chat_response = (

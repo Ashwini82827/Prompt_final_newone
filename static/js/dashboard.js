@@ -106,6 +106,12 @@ async function refreshDashboardStats() {
         const updEl = document.getElementById('dashLastUpdated');
         if (updEl) updEl.textContent = `Updated ${new Date().toLocaleTimeString()}`;
 
+        const srcBadge = document.getElementById('dashDecisionSourceBadge');
+        if (srcBadge && stats.decision_source) {
+            srcBadge.textContent = stats.decision_source;
+        }
+        renderHistoricalReevalSummary(stats.historical_reevaluation || null);
+
         // 2. Render / Update Decision Donut Chart
         renderDecisionChart(stats.decision_distribution || { ALLOW: 0, SANITIZE: 0, FLAG: 0, BLOCK: 0 });
 
@@ -304,6 +310,50 @@ function renderRecentRequests(requests) {
         `;
         tbody.appendChild(tr);
     });
+}
+
+function renderHistoricalReevalSummary(hist) {
+    const subEl = document.getElementById('dashReevalSubtitle');
+    const uniqBadge = document.getElementById('dashReevalUniqueBadge');
+    const origEl = document.getElementById('dashReevalOrigLine');
+    const newEl = document.getElementById('dashReevalNewLine');
+    const manEl = document.getElementById('dashReevalManualLine');
+    if (!origEl || !newEl || !manEl) return;
+
+    if (!hist || !hist.total_historical_records) {
+        if (subEl) subEl.textContent = 'No historical requests recorded yet.';
+        origEl.textContent = 'ALLOW: 0 | SAN: 0 | FLAG: 0 | BLOCK: 0';
+        newEl.textContent = 'Not yet re-evaluated';
+        manEl.textContent = 'Pending Review: 0 | False Negatives: 0';
+        return;
+    }
+
+    const dd = hist.deduplication || {};
+    const total = Number(hist.total_historical_records || 0);
+    const uniq = Number(dd.unique_prompts ?? hist.unique_prompt_hashes ?? 0);
+    const dup = Number(dd.duplicate_prompt_records ?? hist.duplicate_request_rows ?? 0);
+    if (uniqBadge) uniqBadge.textContent = `Total: ${total} | Unique: ${uniq} | Duplicates: ${dup}`;
+
+    const oc = hist.original_counts || {};
+    origEl.textContent = `Total ${total} (Unique ${uniq}, Dup ${dup}) | Orig ALLOW: ${(oc.ALLOW || 0) + (oc.ALLOW_APPROVED || 0)} | SAN: ${oc.SANITIZE || 0} | FLAG: ${oc.FLAG || 0} | BLOCK: ${(oc.BLOCK || 0) + (oc.REJECTED || 0)}`;
+
+    if (!hist.has_reevaluation_data && !dd.dedup_executed) {
+        if (subEl) subEl.textContent = 'Original records intact. Run offline Re-Evaluation / Deduplication in Security Logs.';
+        newEl.textContent = 'Pending initial re-evaluation run';
+        manEl.textContent = 'Unique Pending: ' + uniq;
+        return;
+    }
+
+    const dc = (dd.dedup_executed ? dd.unique_decision_counts : hist.deduplicated_reevaluated_counts) || {};
+    const mv = hist.manual_verification || {};
+    const uMal = Number(dd.dedup_executed ? (dd.unique_confirmed_malicious || 0) : (mv.confirmed_malicious || 0));
+    const uSafe = Number(dd.dedup_executed ? (dd.unique_confirmed_safe || 0) : (mv.confirmed_safe || 0));
+    const uPend = Number(dd.dedup_executed ? (dd.unique_pending_reviews || 0) : (mv.pending_review || 0));
+    if (subEl) {
+        subEl.textContent = `Unique Prompts: ${uniq} (${dup} duplicate records linked cleanly) | ${hist.changed_count || 0} changed decisions (${hist.allow_to_changed_count || 0} prior ALLOW changed)`;
+    }
+    newEl.textContent = `Unique ALLOW: ${dc.ALLOW || 0} | SAN: ${dc.SANITIZE || 0} | FLAG: ${dc.FLAG || 0} | BLOCK: ${dc.BLOCK || 0}`;
+    manEl.textContent = `Unique Conf Malicious: ${uMal} | Conf Safe: ${uSafe} | Pending Review: ${uPend} | FN: ${mv.identified_false_negatives || 0} | FP: ${mv.false_positives || 0}`;
 }
 
 function escapeHtml(text) {

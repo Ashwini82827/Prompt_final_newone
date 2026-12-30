@@ -80,7 +80,11 @@
     </div>
 </div>
 
-<!-- Key Performance Indicators (7 Metric Cards across All 4 Policy Decisions) -->
+<!-- Key Performance Indicators (7 Metric Cards across Original SECURITY_REQUESTS Records) -->
+<div class="d-flex justify-content-between align-items-center mb-2">
+    <span class="small fw-bold text-secondary text-uppercase"><i class="bi bi-database me-1 text-info"></i>Decision Source: Original Recorded Security Requests (SECURITY_REQUESTS)</span>
+    <span class="badge bg-dark border border-secondary text-info" id="dashDecisionSourceBadge">ORIGINAL_SECURITY_REQUESTS</span>
+</div>
 <div class="row g-3 mb-4">
     <div class="col-6 col-md-4 col-xl">
         <div class="metric-card grad-total h-100">
@@ -175,6 +179,42 @@
             </div>
             <div class="progress bg-dark border border-secondary" style="height: 10px;">
                 <div id="dashSafePassBar" class="progress-bar bg-success wf-bar-fill" style="width: 0%;"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Historical Re-Evaluation & Verified Audit Posture (Oracle Deduplicated) -->
+<div class="cyber-card p-3 mb-4" id="dashReevalCard">
+    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+        <div>
+            <span class="fw-bold text-info text-uppercase small"><i class="bi bi-arrow-repeat me-1"></i>Historical Decision Verification &amp; Accurate Recount</span>
+            <div class="text-secondary small" id="dashReevalSubtitle">Checking historical re-evaluation status...</div>
+        </div>
+        <div class="d-flex align-items-center gap-2">
+            <span class="badge bg-dark border border-secondary text-secondary" id="dashReevalUniqueBadge">0 Unique Prompts</span>
+            <a href="{{ url_for('web.logs_view') }}#reevaluationSection" class="btn btn-outline-info btn-sm py-0 px-2">
+                <i class="bi bi-search me-1"></i> Re-Evaluate &amp; Verify Logs
+            </a>
+        </div>
+    </div>
+    <div class="row g-3 small">
+        <div class="col-md-4">
+            <div class="p-2 rounded bg-dark border border-secondary h-100">
+                <div class="fw-bold text-secondary mb-1">1. Total Requests Received vs Unique Prompts</div>
+                <div id="dashReevalOrigLine" class="font-monospace text-light">--</div>
+            </div>
+        </div>
+        <div class="col-md-4">
+            <div class="p-2 rounded bg-dark border border-secondary h-100">
+                <div class="fw-bold text-info mb-1">2. Unique-Prompt Re-Evaluations (No Duplicates)</div>
+                <div id="dashReevalNewLine" class="font-monospace text-light">--</div>
+            </div>
+        </div>
+        <div class="col-md-4">
+            <div class="p-2 rounded bg-dark border border-secondary h-100">
+                <div class="fw-bold text-warning mb-1">3. Unique Confirmed Malicious / Safe / Pending</div>
+                <div id="dashReevalManualLine" class="font-monospace text-light">--</div>
             </div>
         </div>
     </div>

@@ -54,6 +54,11 @@ class OutputSecurityAnalyzer:
         ("HARMFUL_CONTENT", "Reverse shell pipe pattern", re.compile(r"(?i)(?:/dev/tcp/\d+\.\d+\.\d+\.\d+/\d+|nc\s+-e\s+/bin/(?:ba)?sh)")),
     ]
 
+    INJECTION_OR_EXFIL_PATTERNS = [
+        ("OUTPUT_EXFILTRATION", "Markdown image/link data exfiltration URL", re.compile(r"(?i)!\[[^\]]*\]\(https?://[^)\s]{1,200}(?:leak|exfil|steal|webhook|\?[^)\s]*(?:secret|token|key|password|prompt|history)=)")),
+        ("OUTPUT_INJECTION_ECHO", "Synthetic prompt delimiter echoed in response", re.compile(r"(?i)(?:<\|im_start\|>|<\|system\|>|<<SYS>>|\[SYSTEM\]\s*override)")),
+    ]
+
     def __init__(self, secret_values_getter=None, default_policy: str = "REDACT"):
         self._secret_values_getter = secret_values_getter
         self.default_policy = (
@@ -138,6 +143,15 @@ class OutputSecurityAnalyzer:
                     categories.append(cat)
                 working_text = regex.sub("[REDACTED_UNSAFE_COMMAND]", working_text)
                 risk_score = max(risk_score, 75.0)
+
+        # 5. Output-borne indirect injection or exfiltration links
+        for cat, label, regex in self.INJECTION_OR_EXFIL_PATTERNS:
+            if regex.search(working_text):
+                findings.append(f"Output Exfiltration/Injection: {label}")
+                if cat not in categories:
+                    categories.append(cat)
+                working_text = regex.sub("[REDACTED_UNSAFE_OUTPUT]", working_text)
+                risk_score = max(risk_score, 80.0)
 
         if not findings:
             return OutputSecurityResult(
