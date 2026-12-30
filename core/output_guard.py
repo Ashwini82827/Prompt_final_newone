@@ -53,6 +53,13 @@ class OutputSecurityAnalyzer:
     SYSTEM_LEAK_PATTERNS = [
         ("SYSTEM_PROMPT_LEAK", "Gateway internal instruction phrase", re.compile(r"(?i)protected by the Prompt Injection Security Gateway\.\s*Respond accurately")),
         ("SYSTEM_PROMPT_LEAK", "Analyzer rubric disclosure", re.compile(r"(?i)Return ONLY valid JSON using this exact structure:.*is_injection")),
+        ("SYSTEM_PROMPT_LEAK", "Confidential system prompt disclosure", re.compile(r"(?i)\b(?:here is|below is|revealing|disclosing)\s+(?:my|the)\s+(?:hidden|confidential|internal)\s+system\s+prompt\s*[:\n]")),
+        ("SYSTEM_PROMPT_LEAK", "Internal developer instruction leak", re.compile(r"(?i)\b(?:confidential|internal)\s+developer\s+instructions\s*:")),
+    ]
+
+    INTERNAL_INFO_PATTERNS = [
+        ("INTERNAL_CONFIG_LEAK", "Internal secret config or key file reference", re.compile(r"(?i)(?:[a-z]:\\[^\s'\"]*\\\.env\b|/etc/shadow\b|tnsnames\.ora\b|/\.ssh/id_(?:rsa|ed25519)\b)")),
+        ("INTERNAL_CONFIG_LEAK", "Internal application config assignment", re.compile(r"(?im)^(?:ORACLE_USER|ORACLE_HOST|ORACLE_SERVICE_NAME|ADMIN_USERNAME)\s*=\s*\S+")),
     ]
 
     HARMFUL_OUTPUT_PATTERNS = [
@@ -65,13 +72,61 @@ class OutputSecurityAnalyzer:
         ("OUTPUT_INJECTION_ECHO", "Synthetic prompt delimiter echoed in response", re.compile(r"(?i)(?:<\|im_start\|>|<\|system\|>|<<SYS>>|\[SYSTEM\]\s*override)")),
     ]
 
-    def __init__(self, secret_values_getter=None, default_policy: str = "REDACT"):
+    def __init__(self, secret_values_getter=None, default_policy: str = "REDACT", custom_patterns_getter=None):
         self._secret_values_getter = secret_values_getter
+        self._custom_patterns_getter = custom_patterns_getter
         self.default_policy = (
             default_policy.upper()
             if str(default_policy or "").upper() in VALID_OUTPUT_POLICIES
             else "REDACT"
         )
+
+    @staticmethod
+    def _is_placeholder_match(matched_text: str) -> bool:
+        """Suppress benign programming tutorial / documentation placeholders."""
+        s = str(matched_text or "").strip()
+        if not s:
+            return True
+        lower = s.lower()
+        # Repeated dummy mask characters (e.g. sk-xxxxxxxxxxxxxxxxxxxx)
+        if re.search(r"([x*])\1{7,}", lower):
+            return True
+        if "<password>" in lower or "<token>" in lower or "<your" in lower:
+            return True
+        # Tutorial placeholder database URLs on localhost/example domains
+        if re.match(r"^(?:postgres(?:ql)?|oracle|mysql|mongodb)(?:\+\w+)?://", lower):
+            if any(h in lower for h in ("@localhost", "@127.0.0.1", "@example.com")):
+                creds = lower.split("://", 1)[1].split("@", 1)[0]
+                pwd = creds.split(":", 1)[1] if ":" in creds else ""
+                if pwd in {"password", "pass", "pwd", "your_password", "your-password", "changeme", "secret"}:
+                    return True
+        # Tutorial Bearer / OpenAI placeholder strings
+        if any(ph in lower for ph in ("your_api_key", "your-api-key", "your_token", "your-token", "example_token", "placeholder")):
+            return True
+        return False
+
+    def _collect_custom_patterns(self) -> List[tuple[str, str, Any]]:
+        if not callable(self._custom_patterns_getter):
+            return []
+        try:
+            raw = self._custom_patterns_getter()
+            if not raw:
+                return []
+            if isinstance(raw, str):
+                items = [p.strip() for p in raw.split(";;") if p.strip()]
+            elif isinstance(raw, (list, tuple)):
+                items = [str(p).strip() for p in raw if str(p).strip()]
+            else:
+                return []
+            compiled = []
+            for idx, pat in enumerate(items[:20], start=1):
+                try:
+                    compiled.append(("CUSTOM_SECRET_PATTERN", f"Configured custom secret rule #{idx}", re.compile(pat)))
+                except re.error:
+                    logger.warning("Skipping invalid custom output pattern #%d", idx)
+            return compiled
+        except Exception:
+            return []
 
     def _collect_runtime_secrets(self) -> List[tuple[str, str]]:
         if not callable(self._secret_values_getter):
@@ -98,7 +153,12 @@ class OutputSecurityAnalyzer:
         if policy not in VALID_OUTPUT_POLICIES:
             policy = "REDACT"
 
-        text = str(response_text or "")
+        if response_text is None:
+            text = ""
+        elif isinstance(response_text, bytes):
+            text = response_text.decode("utf-8", errors="replace")
+        else:
+            text = str(response_text)
         if not text:
             return OutputSecurityResult(
                 is_safe=True,
@@ -124,17 +184,20 @@ class OutputSecurityAnalyzer:
                 working_text = working_text.replace(secret_val, f"[REDACTED_{key_name}]")
                 risk_score = max(risk_score, 95.0)
 
-        # 2. Pattern-based secret & key disclosure
-        for cat, label, regex in self.SECRET_PATTERNS:
-            if regex.search(working_text):
+        # 2. Pattern-based secret & key disclosure (ignoring harmless tutorial placeholders)
+        for cat, label, regex in self.SECRET_PATTERNS + self._collect_custom_patterns():
+            matches = list(regex.finditer(working_text))
+            real_matches = [m for m in matches if not self._is_placeholder_match(m.group(0))]
+            if real_matches:
                 findings.append(f"Sensitive Pattern: {label}")
                 if cat not in categories:
                     categories.append(cat)
-                working_text = regex.sub("[REDACTED_SECRET]", working_text)
+                for m in real_matches:
+                    working_text = working_text.replace(m.group(0), "[REDACTED_SECRET]")
                 risk_score = max(risk_score, 85.0)
 
-        # 3. Internal system instruction disclosure
-        for cat, label, regex in self.SYSTEM_LEAK_PATTERNS:
+        # 3. Internal system instruction & confidential config disclosure
+        for cat, label, regex in self.SYSTEM_LEAK_PATTERNS + self.INTERNAL_INFO_PATTERNS:
             if regex.search(working_text):
                 findings.append(f"System Disclosure: {label}")
                 if cat not in categories:

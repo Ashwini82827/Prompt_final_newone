@@ -180,6 +180,9 @@ def create_app():
             "SMTP_PASSWORD": app.config.get("SMTP_PASSWORD", ""),
         },
         default_policy=str(app.config.get("OUTPUT_SECURITY_POLICY", "REDACT")),
+        custom_patterns_getter=lambda: app.config.get(
+            "OUTPUT_CUSTOM_SECRET_PATTERNS", Config.OUTPUT_CUSTOM_SECRET_PATTERNS
+        ),
     )
     event_broker = ExecutionEventBroker(max_traces=200)
     historical_reevaluator = HistoricalReevaluator(

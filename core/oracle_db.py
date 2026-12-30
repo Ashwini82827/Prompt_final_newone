@@ -313,7 +313,13 @@ class OracleDatabaseManager:
                         DEFAULT 'COMPLETED',
                     EXECUTION_TIME_MS NUMBER(10,2)
                         DEFAULT 0,
-                    IS_APPROVED NUMBER(1) DEFAULT 0
+                    IS_APPROVED NUMBER(1) DEFAULT 0,
+                    OUTPUT_SCAN_STATUS VARCHAR2(30)
+                        DEFAULT 'NOT_SCANNED',
+                    OUTPUT_DECISION VARCHAR2(30)
+                        DEFAULT 'NOT_APPLICABLE',
+                    REDACTION_STATUS VARCHAR2(40)
+                        DEFAULT 'NONE'
                 )
             """,
 
@@ -422,7 +428,9 @@ class OracleDatabaseManager:
                     RISK_SCORE NUMBER(5,2) DEFAULT 0 NOT NULL,
                     CATEGORIES VARCHAR2(300),
                     FINDINGS CLOB,
-                    EXPLANATION CLOB
+                    EXPLANATION CLOB,
+                    OUTCOME VARCHAR2(30) DEFAULT 'FLAG_OUTPUT',
+                    REDACTION_APPLIED NUMBER(1) DEFAULT 0
                 )
             """,
 
@@ -531,6 +539,28 @@ class OracleDatabaseManager:
                         else:
 
                             existing.append(table_name)
+
+                    # Additive non-destructive column migrations for existing deployments
+                    col_migrations = {
+                        "SECURITY_REQUESTS": {
+                            "OUTPUT_SCAN_STATUS": "ALTER TABLE SECURITY_REQUESTS ADD (OUTPUT_SCAN_STATUS VARCHAR2(30) DEFAULT 'NOT_SCANNED')",
+                            "OUTPUT_DECISION": "ALTER TABLE SECURITY_REQUESTS ADD (OUTPUT_DECISION VARCHAR2(30) DEFAULT 'NOT_APPLICABLE')",
+                            "REDACTION_STATUS": "ALTER TABLE SECURITY_REQUESTS ADD (REDACTION_STATUS VARCHAR2(40) DEFAULT 'NONE')",
+                        },
+                        "OUTPUT_SECURITY_LOGS": {
+                            "OUTCOME": "ALTER TABLE OUTPUT_SECURITY_LOGS ADD (OUTCOME VARCHAR2(30) DEFAULT 'FLAG_OUTPUT')",
+                            "REDACTION_APPLIED": "ALTER TABLE OUTPUT_SECURITY_LOGS ADD (REDACTION_APPLIED NUMBER(1) DEFAULT 0)",
+                        },
+                    }
+                    for tbl_name, col_ddls in col_migrations.items():
+                        cursor.execute(
+                            "SELECT COLUMN_NAME FROM USER_TAB_COLUMNS WHERE TABLE_NAME = :tname",
+                            {"tname": tbl_name},
+                        )
+                        present_cols = {str(r[0]).upper() for r in cursor.fetchall()}
+                        for col_name, alter_ddl in col_ddls.items():
+                            if col_name not in present_cols:
+                                cursor.execute(alter_ddl)
 
                     # Create indexes only when missing.
                     index_definitions = {
@@ -1000,7 +1030,10 @@ class OracleDatabaseManager:
         llm_model: Optional[str] = None,
         response_status: str = "COMPLETED",
         execution_time_ms: float = 0.0,
-        log_full_prompt: bool = True
+        log_full_prompt: bool = True,
+        output_scan_status: str = "NOT_SCANNED",
+        output_decision: str = "NOT_APPLICABLE",
+        redaction_status: str = "NONE",
     ) -> bool:
 
         """Save a security request to SECURITY_REQUESTS."""
@@ -1037,7 +1070,10 @@ class OracleDatabaseManager:
                 LLM_MODEL,
                 RESPONSE_STATUS,
                 EXECUTION_TIME_MS,
-                IS_APPROVED
+                IS_APPROVED,
+                OUTPUT_SCAN_STATUS,
+                OUTPUT_DECISION,
+                REDACTION_STATUS
             )
             VALUES (
                 :req_id,
@@ -1058,7 +1094,10 @@ class OracleDatabaseManager:
                 :llm_model,
                 :resp_status,
                 :exec_time,
-                0
+                0,
+                :out_scan,
+                :out_dec,
+                :red_status
             )
         """
 
@@ -1092,7 +1131,10 @@ class OracleDatabaseManager:
                         ),
                         "llm_model": llm_model,
                         "resp_status": response_status,
-                        "exec_time": float(execution_time_ms)
+                        "exec_time": float(execution_time_ms),
+                        "out_scan": (output_scan_status or "NOT_SCANNED")[:30],
+                        "out_dec": (output_decision or "NOT_APPLICABLE")[:30],
+                        "red_status": (redaction_status or "NONE")[:40],
                     })
 
                 conn.commit()
@@ -1206,7 +1248,11 @@ class OracleDatabaseManager:
                 EXECUTION_TIME_MS,
                 IS_APPROVED,
                 TRIGGERED_RULES,
-                ANALYSIS_EXPLANATION
+                ANALYSIS_EXPLANATION,
+                OUTPUT_SCAN_STATUS,
+                OUTPUT_DECISION,
+                REDACTION_STATUS,
+                RESPONSE_STATUS
             FROM (
                 SELECT
                     inner_tbl.*,
@@ -1236,7 +1282,11 @@ class OracleDatabaseManager:
                         ) AS TRIGGERED_RULES,
                         DBMS_LOB.SUBSTR(
                             ANALYSIS_EXPLANATION, 1500, 1
-                        ) AS ANALYSIS_EXPLANATION
+                        ) AS ANALYSIS_EXPLANATION,
+                        NVL(OUTPUT_SCAN_STATUS, 'NOT_SCANNED') AS OUTPUT_SCAN_STATUS,
+                        NVL(OUTPUT_DECISION, 'NOT_APPLICABLE') AS OUTPUT_DECISION,
+                        NVL(REDACTION_STATUS, 'NONE') AS REDACTION_STATUS,
+                        NVL(RESPONSE_STATUS, 'COMPLETED') AS RESPONSE_STATUS
                     FROM SECURITY_REQUESTS
                     WHERE {where_sql}
                     ORDER BY REQUEST_TIMESTAMP DESC
@@ -1324,6 +1374,10 @@ class OracleDatabaseManager:
                             "analysis_explanation": str(
                                 r[14] or ""
                             ),
+                            "output_scan_status": str(r[15] or "NOT_SCANNED") if len(r) > 15 else "NOT_SCANNED",
+                            "output_decision": str(r[16] or "NOT_APPLICABLE") if len(r) > 16 else "NOT_APPLICABLE",
+                            "redaction_status": str(r[17] or "NONE") if len(r) > 17 else "NONE",
+                            "response_status": str(r[18] or "COMPLETED") if len(r) > 18 else "COMPLETED",
                             "original_decision": str(r[7] or "ALLOW"),
                             "original_risk_score": (
                                 float(r[5])
@@ -1459,6 +1513,22 @@ class OracleDatabaseManager:
             "encoded_attacks_count": 0,
             "indirect_injections_count": 0,
             "output_violations_count": 0,
+            "sensitive_info_detected_count": 0,
+            "redaction_count": 0,
+            "pending_approvals_count": 0,
+            "output_scan_counts": {
+                "SAFE_OUTPUT": 0,
+                "SANITIZED_OUTPUT": 0,
+                "FLAG_OUTPUT": 0,
+                "BLOCK_OUTPUT": 0
+            },
+            "security_test_summary": {
+                "total_runs": 0,
+                "passed": 0,
+                "failed": 0,
+                "pass_rate": 0.0,
+                "latest_batch_id": ""
+            },
             "interception_count": 0,
             "safe_pass_count": 0,
             "threat_interception_rate": 0.0,
@@ -1544,6 +1614,7 @@ class OracleDatabaseManager:
                         stats["approved_requests"] = int(row[7] or 0) if len(row) > 7 else 0
                         stats["rejected_requests"] = int(row[8] or 0) if len(row) > 8 else 0
                         stats["other_requests"] = int(row[9] or 0) if len(row) > 9 else 0
+                    stats["pending_approvals_count"] = stats["flagged_requests"]
 
                     stats["decision_distribution"] = {
                         "ALLOW": stats["allowed_requests"],
@@ -1594,10 +1665,76 @@ class OracleDatabaseManager:
                         pass
 
                     try:
-                        cursor.execute("SELECT COUNT(*) FROM OUTPUT_SECURITY_LOGS")
+                        cursor.execute("""
+                            SELECT
+                                SUM(CASE WHEN OUTPUT_DECISION = 'SAFE_OUTPUT' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN OUTPUT_DECISION = 'SANITIZED_OUTPUT' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN OUTPUT_DECISION = 'FLAG_OUTPUT' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN OUTPUT_DECISION = 'BLOCK_OUTPUT' THEN 1 ELSE 0 END),
+                                SUM(
+                                    CASE WHEN REDACTION_STATUS IN ('INPUT_SANITIZED', 'OUTPUT_REDACTED', 'INPUT_AND_OUTPUT_REDACTED')
+                                        OR SANITIZATION_STATUS LIKE 'SANITIZED%'
+                                        OR OUTPUT_DECISION = 'SANITIZED_OUTPUT'
+                                    THEN 1 ELSE 0 END
+                                )
+                            FROM SECURITY_REQUESTS
+                        """)
+                        out_stat = cursor.fetchone()
+                        if out_stat and len(out_stat) >= 5:
+                            stats["output_scan_counts"] = {
+                                "SAFE_OUTPUT": int(out_stat[0] or 0),
+                                "SANITIZED_OUTPUT": int(out_stat[1] or 0),
+                                "FLAG_OUTPUT": int(out_stat[2] or 0),
+                                "BLOCK_OUTPUT": int(out_stat[3] or 0),
+                            }
+                            stats["redaction_count"] = int(out_stat[4] or 0)
+                    except Exception:
+                        pass
+
+                    try:
+                        cursor.execute("""
+                            SELECT
+                                COUNT(*),
+                                SUM(
+                                    CASE WHEN UPPER(NVL(CATEGORIES, ' ')) LIKE '%SECRET%'
+                                        OR UPPER(NVL(CATEGORIES, ' ')) LIKE '%CREDENTIAL%'
+                                        OR UPPER(NVL(CATEGORIES, ' ')) LIKE '%PII%'
+                                        OR UPPER(NVL(CATEGORIES, ' ')) LIKE '%SYSTEM%'
+                                        OR UPPER(NVL(CATEGORIES, ' ')) LIKE '%INTERNAL%'
+                                    THEN 1 ELSE 0 END
+                                )
+                            FROM OUTPUT_SECURITY_LOGS
+                        """)
                         out_row = cursor.fetchone()
                         if out_row:
                             stats["output_violations_count"] = int(out_row[0] or 0)
+                            stats["sensitive_info_detected_count"] = int(
+                                (out_row[1] if len(out_row) > 1 else None) or out_row[0] or 0
+                            )
+                    except Exception:
+                        pass
+
+                    try:
+                        cursor.execute("""
+                            SELECT
+                                COUNT(*),
+                                SUM(CASE WHEN EVALUATION_RESULT = 'PASS' THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN EVALUATION_RESULT != 'PASS' THEN 1 ELSE 0 END),
+                                MAX(BATCH_ID)
+                            FROM PROMPT_TEST_RESULTS
+                        """)
+                        t_row = cursor.fetchone()
+                        if t_row and len(t_row) >= 4 and int(t_row[0] or 0) > 0:
+                            truns = int(t_row[0] or 0)
+                            tpass = int(t_row[1] or 0)
+                            tfail = int(t_row[2] or 0)
+                            stats["security_test_summary"] = {
+                                "total_runs": truns,
+                                "passed": tpass,
+                                "failed": tfail,
+                                "pass_rate": round((tpass / truns) * 100.0, 1),
+                                "latest_batch_id": str(t_row[3] or ""),
+                            }
                     except Exception:
                         pass
 
@@ -1652,7 +1789,11 @@ class OracleDatabaseManager:
                             RISK_SCORE,
                             RISK_LEVEL,
                             POLICY_DECISION,
-                            GEMINI_CALLED
+                            GEMINI_CALLED,
+                            OUTPUT_SCAN_STATUS,
+                            OUTPUT_DECISION,
+                            REDACTION_STATUS,
+                            RESPONSE_STATUS
                         FROM (
                             SELECT
                                 REQUEST_ID,
@@ -1666,7 +1807,11 @@ class OracleDatabaseManager:
                                 RISK_SCORE,
                                 RISK_LEVEL,
                                 POLICY_DECISION,
-                                GEMINI_CALLED
+                                GEMINI_CALLED,
+                                NVL(OUTPUT_SCAN_STATUS, 'NOT_SCANNED') AS OUTPUT_SCAN_STATUS,
+                                NVL(OUTPUT_DECISION, 'NOT_APPLICABLE') AS OUTPUT_DECISION,
+                                NVL(REDACTION_STATUS, 'NONE') AS REDACTION_STATUS,
+                                NVL(RESPONSE_STATUS, 'COMPLETED') AS RESPONSE_STATUS
                             FROM SECURITY_REQUESTS
                             ORDER BY REQUEST_TIMESTAMP DESC
                         )
@@ -1681,7 +1826,11 @@ class OracleDatabaseManager:
                             "risk_score": float(r[3] or 0),
                             "risk_level": r[4],
                             "policy_decision": r[5],
-                            "gemini_called": bool(r[6])
+                            "gemini_called": bool(r[6]),
+                            "output_scan_status": str(r[7] or "NOT_SCANNED") if len(r) > 7 else "NOT_SCANNED",
+                            "output_decision": str(r[8] or "NOT_APPLICABLE") if len(r) > 8 else "NOT_APPLICABLE",
+                            "redaction_status": str(r[9] or "NONE") if len(r) > 9 else "NONE",
+                            "response_status": str(r[10] or "COMPLETED") if len(r) > 10 else "COMPLETED",
                         }
                         for r in cursor.fetchall()
                     ]
@@ -2048,7 +2197,10 @@ class OracleDatabaseManager:
                             GEMINI_CALLED,
                             LLM_MODEL,
                             RESPONSE_STATUS,
-                            IS_APPROVED
+                            IS_APPROVED,
+                            NVL(OUTPUT_SCAN_STATUS, 'NOT_SCANNED'),
+                            NVL(OUTPUT_DECISION, 'NOT_APPLICABLE'),
+                            NVL(REDACTION_STATUS, 'NONE')
                         FROM SECURITY_REQUESTS
                         WHERE REQUEST_ID = :req_id
                     """, {"req_id": request_id})
@@ -2083,6 +2235,9 @@ class OracleDatabaseManager:
                         "llm_model": str(row[14] or ""),
                         "response_status": str(row[15] or ""),
                         "is_approved": int(row[16] or 0),
+                        "output_scan_status": str(row[17] or "NOT_SCANNED") if len(row) > 17 else "NOT_SCANNED",
+                        "output_decision": str(row[18] or "NOT_APPLICABLE") if len(row) > 18 else "NOT_APPLICABLE",
+                        "redaction_status": str(row[19] or "NONE") if len(row) > 19 else "NONE",
                     }
         except Exception as e:
             logger.error("Failed to fetch security request %s: %s", request_id, e)
@@ -2192,6 +2347,9 @@ class OracleDatabaseManager:
         reviewer: str = "admin",
         reeval_decision: Optional[str] = None,
         reeval_score: Optional[float] = None,
+        output_scan_status: Optional[str] = None,
+        output_decision: Optional[str] = None,
+        redaction_status: Optional[str] = None,
     ) -> bool:
         """Approve a request currently marked FLAG (prevents duplicate/non-FLAG approvals) and record reviewer audit."""
 
@@ -2208,7 +2366,10 @@ class OracleDatabaseManager:
                             POLICY_DECISION = 'ALLOW_APPROVED',
                             GEMINI_CALLED = :gem_called,
                             LLM_MODEL = NVL(:llm_model, LLM_MODEL),
-                            RESPONSE_STATUS = :resp_status
+                            RESPONSE_STATUS = :resp_status,
+                            OUTPUT_SCAN_STATUS = NVL(:out_scan, OUTPUT_SCAN_STATUS),
+                            OUTPUT_DECISION = NVL(:out_dec, OUTPUT_DECISION),
+                            REDACTION_STATUS = NVL(:red_stat, REDACTION_STATUS)
                         WHERE
                             REQUEST_ID = :req_id
                             AND POLICY_DECISION = 'FLAG'
@@ -2218,6 +2379,9 @@ class OracleDatabaseManager:
                         "gem_called": 1 if gemini_called else 0,
                         "llm_model": llm_model,
                         "resp_status": response_status,
+                        "out_scan": output_scan_status,
+                        "out_dec": output_decision,
+                        "red_stat": redaction_status,
                     })
 
                     updated = cursor.rowcount > 0
@@ -2717,8 +2881,15 @@ class OracleDatabaseManager:
         categories: List[str],
         findings: List[str],
         explanation: str,
+        outcome: Optional[str] = None,
+        redaction_applied: bool = False,
     ) -> bool:
         """Persist separate AI output security inspection record in Oracle."""
+        derived_outcome = outcome or (
+            "BLOCK_OUTPUT" if action_taken == "BLOCKED"
+            else ("SANITIZED_OUTPUT" if action_taken == "REDACTED"
+                  else ("FLAG_OUTPUT" if action_taken == "FLAGGED" else "SAFE_OUTPUT"))
+        )
         try:
             with self.connection() as conn:
                 with conn.cursor() as cursor:
@@ -2726,11 +2897,11 @@ class OracleDatabaseManager:
                         INSERT INTO OUTPUT_SECURITY_LOGS (
                             OUTPUT_EVENT_ID, CREATED_AT, REQUEST_ID, SOURCE_APP,
                             POLICY_CONFIGURED, ACTION_TAKEN, RISK_SCORE,
-                            CATEGORIES, FINDINGS, EXPLANATION
+                            CATEGORIES, FINDINGS, EXPLANATION, OUTCOME, REDACTION_APPLIED
                         ) VALUES (
                             :eid, CURRENT_TIMESTAMP, :rid, :sapp,
                             :pol, :act, :rscore,
-                            :cats, :fnds, :expl
+                            :cats, :fnds, :expl, :outc, :red_app
                         )
                     """, {
                         "eid": output_event_id,
@@ -2742,6 +2913,8 @@ class OracleDatabaseManager:
                         "cats": ",".join(categories or [])[:300] or None,
                         "fnds": json.dumps(findings or []),
                         "expl": (explanation or "")[:2000],
+                        "outc": derived_outcome[:30],
+                        "red_app": 1 if (redaction_applied or action_taken == "REDACTED") else 0,
                     })
                 conn.commit()
             return True
@@ -2758,14 +2931,17 @@ class OracleDatabaseManager:
                     cursor.execute("""
                         SELECT OUTPUT_EVENT_ID, TS, REQUEST_ID, SOURCE_APP,
                                POLICY_CONFIGURED, ACTION_TAKEN, RISK_SCORE,
-                               CATEGORIES, FINDINGS, EXPLANATION
+                               CATEGORIES, FINDINGS, EXPLANATION,
+                               OUTCOME, REDACTION_APPLIED
                         FROM (
                             SELECT OUTPUT_EVENT_ID,
                                    TO_CHAR(CREATED_AT, 'YYYY-MM-DD HH24:MI:SS') AS TS,
                                    REQUEST_ID, SOURCE_APP, POLICY_CONFIGURED,
                                    ACTION_TAKEN, RISK_SCORE, CATEGORIES,
                                    DBMS_LOB.SUBSTR(FINDINGS, 1500, 1) AS FINDINGS,
-                                   DBMS_LOB.SUBSTR(EXPLANATION, 1500, 1) AS EXPLANATION
+                                   DBMS_LOB.SUBSTR(EXPLANATION, 1500, 1) AS EXPLANATION,
+                                   NVL(OUTCOME, 'FLAG_OUTPUT') AS OUTCOME,
+                                   NVL(REDACTION_APPLIED, 0) AS REDACTION_APPLIED
                             FROM OUTPUT_SECURITY_LOGS
                             ORDER BY CREATED_AT DESC
                         ) WHERE ROWNUM <= :lim
@@ -2776,13 +2952,16 @@ class OracleDatabaseManager:
                             fnds = json.loads(r[8]) if r[8] else []
                         except Exception:
                             fnds = [r[8]] if r[8] else []
+                        act = str(r[5] or "")
                         rows.append({
                             "output_event_id": str(r[0]),
                             "timestamp": str(r[1] or ""),
                             "request_id": str(r[2] or ""),
                             "source_app": str(r[3] or ""),
                             "policy_configured": str(r[4] or ""),
-                            "action_taken": str(r[5] or ""),
+                            "action_taken": act,
+                            "outcome": str(r[10] or ("SANITIZED_OUTPUT" if act == "REDACTED" else "FLAG_OUTPUT")),
+                            "redaction_applied": bool(r[11]) or act == "REDACTED",
                             "risk_score": float(r[6] or 0.0),
                             "categories": [c for c in str(r[7] or "").split(",") if c],
                             "findings": fnds if isinstance(fnds, list) else [str(fnds)],

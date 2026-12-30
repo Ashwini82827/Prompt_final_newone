@@ -57,14 +57,57 @@ def _trace_privacy_redact() -> bool:
     return not is_admin_authenticated()
 
 
-def _apply_output_security(request_id: str, source_app: str, raw_text: str):
+def _compute_output_audit_fields(
+    sanitization_applied: bool,
+    output_security_meta: Optional[Dict[str, Any]],
+    llm_error: Optional[str] = None,
+) -> tuple[str, str, str]:
+    """Compute standardized Oracle audit columns (output_scan_status, output_decision, redaction_status)."""
+    checked = bool(output_security_meta and output_security_meta.get("checked"))
+    if checked:
+        out_scan_status = "ERROR_SCANNED" if llm_error else "SCANNED"
+        out_decision = str(output_security_meta.get("outcome") or "SAFE_OUTPUT")
+    else:
+        out_scan_status = "NOT_SCANNED"
+        out_decision = "NOT_APPLICABLE"
+
+    if sanitization_applied and out_decision == "SANITIZED_OUTPUT":
+        redaction_status = "INPUT_AND_OUTPUT_REDACTED"
+    elif out_decision == "SANITIZED_OUTPUT":
+        redaction_status = "OUTPUT_REDACTED"
+    elif out_decision == "BLOCK_OUTPUT":
+        redaction_status = "OUTPUT_BLOCKED"
+    elif out_decision == "FLAG_OUTPUT":
+        redaction_status = "OUTPUT_FLAGGED"
+    elif sanitization_applied:
+        redaction_status = "INPUT_SANITIZED"
+    else:
+        redaction_status = "NONE"
+
+    return out_scan_status, out_decision, redaction_status
+
+
+def _apply_output_security(request_id: str, source_app: str, raw_text: Any):
     """Run OutputSecurityAnalyzer on LLM text and persist separate output audit log."""
     guard = getattr(current_app, "output_guard", None)
-    if not guard or not raw_text:
-        return raw_text, {"checked": False, "action_taken": "ALLOW", "outcome": "SAFE_OUTPUT", "findings": [], "risk_score": 0.0}
+    text_val = (
+        raw_text.decode("utf-8", errors="replace")
+        if isinstance(raw_text, bytes)
+        else ("" if raw_text is None else str(raw_text))
+    )
+    if not guard or not text_val:
+        return text_val if raw_text is not None else raw_text, {
+            "checked": False,
+            "is_safe": True,
+            "action_taken": "ALLOW",
+            "outcome": "SAFE_OUTPUT",
+            "findings": [],
+            "risk_score": 0.0,
+        }
 
     policy = str(current_app.config.get("OUTPUT_SECURITY_POLICY", guard.default_policy or "REDACT")).upper()
-    out_res = guard.inspect_output(raw_text, policy_override=policy)
+    out_res = guard.inspect_output(text_val, policy_override=policy)
+    out_outcome = getattr(out_res, "outcome", "SAFE_OUTPUT")
 
     if not out_res.is_safe and hasattr(current_app.oracle_db, "log_output_security_event"):
         try:
@@ -78,6 +121,8 @@ def _apply_output_security(request_id: str, source_app: str, raw_text: str):
                 categories=out_res.categories,
                 findings=out_res.findings,
                 explanation=out_res.explanation,
+                outcome=out_outcome,
+                redaction_applied=(out_outcome == "SANITIZED_OUTPUT"),
             )
         except Exception:
             current_app.logger.debug("Output security logging skipped cleanly.")
@@ -87,7 +132,7 @@ def _apply_output_security(request_id: str, source_app: str, raw_text: str):
         "is_safe": out_res.is_safe,
         "policy": out_res.policy_configured,
         "action_taken": out_res.action_taken,
-        "outcome": getattr(out_res, "outcome", "SAFE_OUTPUT"),
+        "outcome": out_outcome,
         "risk_score": out_res.risk_score,
         "categories": out_res.categories,
         "findings": out_res.findings,
@@ -873,6 +918,11 @@ def gateway_endpoint():
         "Persisting security telemetry, audit record, and chat turn to Oracle Database.",
         next_destination="Client Response Delivered",
     )
+    out_scan_status, out_decision, redaction_status = _compute_output_audit_fields(
+        sanitization_applied=bool(merged["sanitization_applied"]),
+        output_security_meta=output_security_meta,
+        llm_error=llm_error,
+    )
     oracle_logged = False
     try:
         log_full = current_app.config.get("PRIVACY_LOG_FULL_PROMPT", False)
@@ -894,7 +944,10 @@ def gateway_endpoint():
             ),
             response_status=response_status,
             execution_time_ms=execution_time_ms,
-            log_full_prompt=log_full
+            log_full_prompt=log_full,
+            output_scan_status=out_scan_status,
+            output_decision=out_decision,
+            redaction_status=redaction_status,
         ))
         # Encrypt quarantined FLAG prompt in vault when full prompt logging is disabled
         if oracle_logged and decision_name == "FLAG" and not log_full and hasattr(oracle_db, "store_quarantined_prompt"):
@@ -1460,6 +1513,11 @@ def approve_request_endpoint():
             )
             resp_status = "APPROVED_LLM_ERROR"
 
+        app_out_scan, app_out_dec, app_red_status = _compute_output_audit_fields(
+            sanitization_applied=bool(fresh_decision.sanitization_applied),
+            output_security_meta=output_security_meta,
+            llm_error=llm_error,
+        )
         reviewer = session.get("admin_user") or "admin"
         review_notes = str(data.get("notes") or data.get("reason") or "Approved after fresh re-evaluation.").strip()
         updated = current_app.oracle_db.approve_flagged_request(
@@ -1471,6 +1529,9 @@ def approve_request_endpoint():
             reviewer=reviewer,
             reeval_decision=fresh_dec_name,
             reeval_score=fresh_decision.risk_score,
+            output_scan_status=app_out_scan,
+            output_decision=app_out_dec,
+            redaction_status=app_red_status,
         )
         if not updated:
             return jsonify({
@@ -2327,11 +2388,18 @@ def upload_file_endpoint():
                     metadata=dict(output_security_meta or {}),
                 )
             else:
-                llm_error = (
+                raw_err = (
                     llm_result.get("error", "Unknown Gemini error.")
                     if isinstance(llm_result, dict)
                     else "Invalid response from Gemini service."
                 )
+                t_out = time.perf_counter()
+                llm_error, output_security_meta = _apply_output_security(
+                    request_id=request_id,
+                    source_app="FILE_UPLOAD",
+                    raw_text=str(raw_err),
+                )
+                out_ms = round((time.perf_counter() - t_out) * 1000.0, 2)
                 response_status = "LLM_ERROR"
                 broker.emit(
                     request_id,
@@ -2344,9 +2412,11 @@ def upload_file_endpoint():
                 broker.emit(
                     request_id,
                     "OUTPUT_GUARD",
-                    "SKIPPED",
-                    "Skipped because Gemini returned an error.",
-                    duration_ms=0.0,
+                    "BLOCKED" if (output_security_meta and output_security_meta.get("action_taken") == "BLOCKED") else "COMPLETED",
+                    f"Output Security Guard inspected Gemini error: outcome={output_security_meta.get('outcome', 'SAFE_OUTPUT')}.",
+                    duration_ms=out_ms,
+                    findings=list(output_security_meta.get("findings") or []),
+                    metadata=dict(output_security_meta or {}, reason="LLM_ERROR_INSPECTED"),
                 )
 
         except Exception as exc:
@@ -2354,7 +2424,13 @@ def upload_file_endpoint():
             current_app.logger.exception(
                 "Gemini file analysis failed."
             )
-            llm_error = str(exc)
+            t_out = time.perf_counter()
+            llm_error, output_security_meta = _apply_output_security(
+                request_id=request_id,
+                source_app="FILE_UPLOAD",
+                raw_text=str(exc),
+            )
+            out_ms = round((time.perf_counter() - t_out) * 1000.0, 2)
             response_status = "LLM_ERROR"
             broker.emit(
                 request_id,
@@ -2366,9 +2442,11 @@ def upload_file_endpoint():
             broker.emit(
                 request_id,
                 "OUTPUT_GUARD",
-                "SKIPPED",
-                "Skipped because Gemini did not return output.",
-                duration_ms=0.0,
+                "BLOCKED" if (output_security_meta and output_security_meta.get("action_taken") == "BLOCKED") else "COMPLETED",
+                f"Output Security Guard inspected Gemini exception: outcome={output_security_meta.get('outcome', 'SAFE_OUTPUT')}.",
+                duration_ms=out_ms,
+                findings=list(output_security_meta.get("findings") or []),
+                metadata=dict(output_security_meta or {}, reason="LLM_EXCEPTION_INSPECTED"),
             )
 
     elif decision.requires_approval:
@@ -2422,6 +2500,11 @@ def upload_file_endpoint():
         "PROCESSING",
         "Recording file security inspection event in Oracle SECURITY_REQUESTS.",
     )
+    f_out_scan, f_out_dec, f_red_status = _compute_output_audit_fields(
+        sanitization_applied=bool(decision.sanitization_applied),
+        output_security_meta=output_security_meta,
+        llm_error=llm_error,
+    )
     oracle_logged = False
     try:
         log_full = current_app.config.get("PRIVACY_LOG_FULL_PROMPT", False)
@@ -2452,7 +2535,10 @@ def upload_file_endpoint():
             ),
             response_status=response_status,
             execution_time_ms=execution_time_ms,
-            log_full_prompt=log_full
+            log_full_prompt=log_full,
+            output_scan_status=f_out_scan,
+            output_decision=f_out_dec,
+            redaction_status=f_red_status,
         ))
         if oracle_logged and decision_name == "FLAG" and not log_full and hasattr(current_app.oracle_db, "store_quarantined_prompt"):
             current_app.oracle_db.store_quarantined_prompt(

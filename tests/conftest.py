@@ -66,6 +66,9 @@ class InMemoryAuditOracle:
         response_status="COMPLETED",
         execution_time_ms=0.0,
         log_full_prompt=True,
+        output_scan_status="NOT_SCANNED",
+        output_decision="NOT_APPLICABLE",
+        redaction_status="NONE",
     ):
         prompt_hash = hashlib.sha256((raw_prompt or "").encode("utf-8")).hexdigest()
         snippet = (
@@ -95,6 +98,9 @@ class InMemoryAuditOracle:
                 "response_status": response_status,
                 "execution_time_ms": float(execution_time_ms),
                 "is_approved": 0,
+                "output_scan_status": output_scan_status or "NOT_SCANNED",
+                "output_decision": output_decision or "NOT_APPLICABLE",
+                "redaction_status": redaction_status or "NONE",
                 "triggered_rules": list(triggered_rules or []),
                 "analysis_explanation": explanation or "",
             },
@@ -242,6 +248,8 @@ class InMemoryAuditOracle:
         risk_dist = {"LOW": 0, "MEDIUM": 0, "HIGH": 0, "CRITICAL": 0}
         encoded_cnt = 0
         indirect_cnt = 0
+        output_scan_counts = {"SAFE_OUTPUT": 0, "SANITIZED_OUTPUT": 0, "FLAG_OUTPUT": 0, "BLOCK_OUTPUT": 0}
+        redaction_cnt = 0
         for r in self.requests:
             if r["risk_level"] in risk_dist:
                 risk_dist[r["risk_level"]] += 1
@@ -252,6 +260,20 @@ class InMemoryAuditOracle:
                 r.get("source_app") == "FILE_UPLOAD" and r.get("policy_decision") in ("BLOCK", "FLAG", "REJECTED")
             ):
                 indirect_cnt += 1
+            odec = str(r.get("output_decision") or "NOT_APPLICABLE")
+            if odec in output_scan_counts:
+                output_scan_counts[odec] += 1
+            red_s = str(r.get("redaction_status") or "NONE")
+            san_s = str(r.get("sanitization_status") or "NONE")
+            if red_s in ("INPUT_SANITIZED", "OUTPUT_REDACTED", "INPUT_AND_OUTPUT_REDACTED") or san_s.startswith("SANITIZED") or odec == "SANITIZED_OUTPUT":
+                redaction_cnt += 1
+        sens_cnt = sum(
+            1 for ev in self.output_security_logs
+            if any(k in ",".join(ev.get("categories") or []).upper() for k in ("SECRET", "CREDENTIAL", "PII", "SYSTEM", "INTERNAL"))
+        ) or len(self.output_security_logs)
+        truns = len(self.prompt_test_results)
+        tpass = sum(1 for tr in self.prompt_test_results if tr.get("evaluation_result") == "PASS")
+        tfail = truns - tpass
         return enrich_dashboard_stats_rates({
             "total_requests": total,
             "allowed_requests": allows,
@@ -265,6 +287,17 @@ class InMemoryAuditOracle:
             "encoded_attacks_count": encoded_cnt,
             "indirect_injections_count": indirect_cnt,
             "output_violations_count": len(self.output_security_logs),
+            "sensitive_info_detected_count": sens_cnt,
+            "redaction_count": redaction_cnt,
+            "pending_approvals_count": flags,
+            "output_scan_counts": output_scan_counts,
+            "security_test_summary": {
+                "total_runs": truns,
+                "passed": tpass,
+                "failed": tfail,
+                "pass_rate": round((tpass / truns) * 100.0, 1) if truns else 0.0,
+                "latest_batch_id": str(self.prompt_test_results[0].get("batch_id", "")) if truns else "",
+            },
             "average_risk_score": avg_risk,
             "decision_distribution": {
                 "ALLOW": allows,
@@ -355,7 +388,20 @@ class InMemoryAuditOracle:
             items.append(copy)
         return {"items": items[(page - 1) * per_page:page * per_page], "total_records": len(items), "page": page, "per_page": per_page, "total_pages": max(1, (len(items) + per_page - 1) // per_page)}
 
-    def approve_flagged_request(self, request_id, gemini_called=False, llm_model=None, response_status="APPROVED_AND_COMPLETED", explanation_note=None, reviewer="admin", reeval_decision=None, reeval_score=None):
+    def approve_flagged_request(
+        self,
+        request_id,
+        gemini_called=False,
+        llm_model=None,
+        response_status="APPROVED_AND_COMPLETED",
+        explanation_note=None,
+        reviewer="admin",
+        reeval_decision=None,
+        reeval_score=None,
+        output_scan_status=None,
+        output_decision=None,
+        redaction_status=None,
+    ):
         for r in self.requests:
             if r["request_id"] == request_id and r["policy_decision"] == "FLAG" and int(r.get("is_approved") or 0) == 0:
                 r["is_approved"] = 1
@@ -363,6 +409,12 @@ class InMemoryAuditOracle:
                 r["gemini_called"] = bool(gemini_called)
                 r["llm_model"] = llm_model or r.get("llm_model", "")
                 r["response_status"] = response_status
+                if output_scan_status:
+                    r["output_scan_status"] = output_scan_status
+                if output_decision:
+                    r["output_decision"] = output_decision
+                if redaction_status:
+                    r["redaction_status"] = redaction_status
                 self.approval_audit.insert(0, {
                     "audit_id": f"aud_{len(self.approval_audit)+1}",
                     "request_id": request_id,
@@ -477,7 +529,12 @@ class InMemoryAuditOracle:
         })
         return True
 
-    def log_output_security_event(self, output_event_id, request_id, source_app, policy_configured, action_taken, risk_score, categories, findings, explanation):
+    def log_output_security_event(self, output_event_id, request_id, source_app, policy_configured, action_taken, risk_score, categories, findings, explanation, outcome=None, redaction_applied=False):
+        derived_outcome = outcome or (
+            "BLOCK_OUTPUT" if action_taken == "BLOCKED"
+            else ("SANITIZED_OUTPUT" if action_taken == "REDACTED"
+                  else ("FLAG_OUTPUT" if action_taken == "FLAGGED" else "SAFE_OUTPUT"))
+        )
         self.output_security_logs.insert(0, {
             "output_event_id": output_event_id,
             "timestamp": "2026-12-07 12:00:00",
@@ -485,6 +542,8 @@ class InMemoryAuditOracle:
             "source_app": source_app,
             "policy_configured": policy_configured,
             "action_taken": action_taken,
+            "outcome": derived_outcome,
+            "redaction_applied": bool(redaction_applied or action_taken == "REDACTED"),
             "risk_score": float(risk_score),
             "categories": list(categories or []),
             "findings": list(findings or []),

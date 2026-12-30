@@ -64,6 +64,10 @@ class InMemoryAuditOracle:
         response_status="COMPLETED",
         execution_time_ms=0.0,
         log_full_prompt=True,
+        output_scan_status="NOT_SCANNED",
+        output_decision="NOT_APPLICABLE",
+        redaction_status="NONE",
+        **kwargs,
     ):
         prompt_hash = hashlib.sha256((raw_prompt or "").encode("utf-8")).hexdigest()
         snippet = (
@@ -93,6 +97,9 @@ class InMemoryAuditOracle:
                 "response_status": response_status,
                 "execution_time_ms": float(execution_time_ms),
                 "is_approved": 0,
+                "output_scan_status": output_scan_status or "NOT_SCANNED",
+                "output_decision": output_decision or "NOT_APPLICABLE",
+                "redaction_status": redaction_status or "NONE",
                 "triggered_rules": list(triggered_rules or []),
                 "analysis_explanation": explanation or "",
             },
@@ -256,7 +263,7 @@ class InMemoryAuditOracle:
             items.append(c)
         return {"items": items, "total_records": len(items), "page": page, "per_page": per_page, "total_pages": 1}
 
-    def approve_flagged_request(self, request_id, gemini_called=False, llm_model=None, response_status="APPROVED_AND_COMPLETED", explanation_note=None, reviewer="admin", reeval_decision=None, reeval_score=None):
+    def approve_flagged_request(self, request_id, gemini_called=False, llm_model=None, response_status="APPROVED_AND_COMPLETED", explanation_note=None, reviewer="admin", reeval_decision=None, reeval_score=None, output_scan_status=None, output_decision=None, redaction_status=None, **kwargs):
         for r in self.requests:
             if r["request_id"] == request_id and r["policy_decision"] == "FLAG" and int(r.get("is_approved") or 0) == 0:
                 r["is_approved"] = 1
@@ -264,6 +271,12 @@ class InMemoryAuditOracle:
                 r["gemini_called"] = bool(gemini_called)
                 r["llm_model"] = llm_model or ""
                 r["response_status"] = response_status
+                if output_scan_status:
+                    r["output_scan_status"] = output_scan_status
+                if output_decision:
+                    r["output_decision"] = output_decision
+                if redaction_status:
+                    r["redaction_status"] = redaction_status
                 return True
         return False
 
@@ -283,6 +296,9 @@ class InMemoryAuditOracle:
         return True
 
     def log_notification(self, *args, **kwargs):
+        return True
+
+    def log_output_security_event(self, *args, **kwargs):
         return True
 
 

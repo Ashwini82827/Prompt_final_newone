@@ -99,6 +99,10 @@ class Config:
         "OUTPUT_SECURITY_POLICY", "REDACT"
     ).strip().upper()
 
+    OUTPUT_CUSTOM_SECRET_PATTERNS = os.getenv(
+        "OUTPUT_CUSTOM_SECRET_PATTERNS", ""
+    ).strip()
+
     # SMTP Email & Security Notifications
     NOTIFICATIONS_ENABLED = os.getenv(
         "NOTIFICATIONS_ENABLED", "false"

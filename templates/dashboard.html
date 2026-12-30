@@ -221,7 +221,11 @@
     <div class="d-flex flex-wrap gap-2 mt-2 pt-2 border-top border-secondary small" id="dashAttackTelemetryLine">
         <span class="badge bg-dark border border-secondary text-secondary">Encoded Attacks: <strong id="dashEncodedAttacks" class="text-info">0</strong></span>
         <span class="badge bg-dark border border-secondary text-secondary">Indirect Injections: <strong id="dashIndirectInjections" class="text-warning">0</strong></span>
+        <span class="badge bg-dark border border-secondary text-secondary">Sensitive Info Leaks: <strong id="dashSensitiveCount" class="text-danger">0</strong></span>
+        <span class="badge bg-dark border border-secondary text-secondary">Redactions Applied: <strong id="dashRedactionCount" class="text-info">0</strong></span>
         <span class="badge bg-dark border border-secondary text-secondary">Output Security Violations: <strong id="dashOutputViolations" class="text-danger">0</strong></span>
+        <span class="badge bg-dark border border-secondary text-secondary">Output Decisions: <strong id="dashOutputBreakdown" class="text-light">--</strong></span>
+        <span class="badge bg-dark border border-secondary text-secondary">Security Test Results: <strong id="dashSecurityTestSummary" class="text-success">0 runs</strong></span>
     </div>
 </div>
 
@@ -282,16 +286,17 @@
                             <th>Time</th>
                             <th>Request ID</th>
                             <th>Prompt Snippet</th>
-                            <th>Risk Score</th>
+                            <th>Input Risk</th>
                             <th>Risk Level</th>
-                            <th>Policy Decision</th>
+                            <th>Input Decision</th>
+                            <th>Output Scan</th>
                             <th>Gemini LLM</th>
                             <th>Action</th>
                         </tr>
                     </thead>
                     <tbody id="recentRequestsBody">
                         <tr>
-                            <td colspan="8" class="text-center text-secondary py-4">
+                            <td colspan="9" class="text-center text-secondary py-4">
                                 <div class="spinner-border spinner-border-sm text-info me-2"></div>
                                 Querying Oracle Database telemetry...
                             </td>

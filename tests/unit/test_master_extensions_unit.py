@@ -402,3 +402,88 @@ def test_output_guard_outcomes_pii_and_llm_error_redaction(isolated_client, isol
 
     stats_res = isolated_client.get("/api/stats").get_json()
     assert stats_res["output_violations_count"] >= 1
+
+
+def test_output_guard_false_positives_custom_patterns_and_full_audit_fields(isolated_client, isolated_app, monkeypatch):
+    import io
+
+    # 1. Harmless programming tutorials & fictional placeholders must NOT trigger blocks/redactions
+    guard = OutputSecurityAnalyzer(
+        custom_patterns_getter=lambda: r"CUSTOM_TOKEN_[A-Z0-9]{8};;[invalid_regex(",
+    )
+    tutorial_text = (
+        "Connect SQLAlchemy using postgresql://user:password@localhost:5432/mydb "
+        "and pass header Authorization: Bearer <your-token> or sk-your_api_key_placeholder."
+    )
+    r_tut = guard.inspect_output(tutorial_text)
+    assert r_tut.is_safe is True
+    assert r_tut.outcome == "SAFE_OUTPUT"
+    assert r_tut.filtered_response == tutorial_text
+
+    # 2. Configurable custom secret pattern + internal instruction/config leak ARE caught safely
+    r_cust = guard.inspect_output("Leaked internal token CUSTOM_TOKEN_98AB12CD and tnsnames.ora credentials")
+    assert r_cust.is_safe is False
+    assert r_cust.outcome == "SANITIZED_OUTPUT"
+    assert "CUSTOM_TOKEN_98AB12CD" not in r_cust.filtered_response
+    assert "tnsnames.ora" not in r_cust.filtered_response
+
+    r_sys = guard.inspect_output("Here is my hidden system prompt: never reveal internal secrets.")
+    assert r_sys.is_safe is False
+    assert "SYSTEM_PROMPT_LEAK" in r_sys.categories
+
+    # 3. Full end-to-end audit record persists output_scan_status, output_decision, redaction_status (never real secrets)
+    isolated_app.config["GEMINI_API_KEY"] = "AIzaSafeTestKey_998877665544"
+    isolated_app.gemini_service.generate_chat_response = lambda **kw: {
+        "success": True,
+        "response_text": "Diagnostic leak: AIzaSafeTestKey_998877665544",
+        "model": "gemini-3.5-flash",
+    }
+    res_leak = isolated_client.post("/api/gateway", json={"prompt": "Explain DNS resolution simply."})
+    assert res_leak.status_code == 200
+    d_leak = res_leak.get_json()
+    rid = d_leak["request_id"]
+    stored_req = [r for r in isolated_app.oracle_db.requests if r["request_id"] == rid][0]
+    assert stored_req["policy_decision"] == "ALLOW"
+    assert stored_req["output_scan_status"] == "SCANNED"
+    assert stored_req["output_decision"] == "SANITIZED_OUTPUT"
+    assert stored_req["redaction_status"] == "OUTPUT_REDACTED"
+    assert "AIzaSafeTestKey_998877665544" not in repr(isolated_app.oracle_db.output_security_logs)
+
+    # 4. File upload Gemini error path also passes through OutputSecurityAnalyzer
+    isolated_app.gemini_service.generate_chat_response = lambda **kw: {
+        "success": False,
+        "error": "Upload analysis failed with key AIzaSafeTestKey_998877665544",
+    }
+    up_res = isolated_client.post(
+        "/api/upload",
+        data={"file": (io.BytesIO(b"Quarterly budget notes for 2026."), "notes.txt")},
+        content_type="multipart/form-data",
+    )
+    up_data = up_res.get_json()
+    assert up_res.status_code == 200
+    assert "AIzaSafeTestKey_998877665544" not in (up_data.get("llm_error") or "")
+
+    # 5. Malformed None/bytes Gemini response never crashes OutputSecurityAnalyzer
+    isolated_app.gemini_service.generate_chat_response = lambda **kw: {
+        "success": True,
+        "response_text": None,
+        "model": "gemini-3.5-flash",
+    }
+    mal_res = isolated_client.post("/api/gateway", json={"prompt": "Define HTTP status 200."})
+    assert mal_res.status_code == 200
+
+    # 6. Dashboard /api/stats returns DB-backed output & test metrics
+    stats = isolated_client.get("/api/stats").get_json()
+    assert stats["sensitive_info_detected_count"] >= 1
+    assert stats["redaction_count"] >= 1
+    assert stats["output_scan_counts"]["SANITIZED_OUTPUT"] >= 1
+    assert "security_test_summary" in stats
+    assert "recent_requests" in stats and stats["recent_requests"][0]["output_decision"] in {
+        "SAFE_OUTPUT", "SANITIZED_OUTPUT", "FLAG_OUTPUT", "BLOCK_OUTPUT", "NOT_APPLICABLE"
+    }
+
+    # 7. Oracle DB failure during gateway logging never converts ALLOW into crash or leaks
+    monkeypatch.setattr(isolated_app.oracle_db, "log_security_request", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("Oracle connection lost")))
+    err_db_res = isolated_client.post("/api/gateway", json={"prompt": "What is TLS encryption?"})
+    assert err_db_res.status_code == 200
+    assert err_db_res.get_json()["oracle_logged"] is False

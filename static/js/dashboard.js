@@ -112,10 +112,27 @@ async function refreshDashboardStats() {
         }
         const encEl = document.getElementById('dashEncodedAttacks');
         const indEl = document.getElementById('dashIndirectInjections');
+        const sensEl = document.getElementById('dashSensitiveCount');
+        const redEl = document.getElementById('dashRedactionCount');
         const outEl = document.getElementById('dashOutputViolations');
+        const outBkEl = document.getElementById('dashOutputBreakdown');
+        const testEl = document.getElementById('dashSecurityTestSummary');
         if (encEl) encEl.textContent = Number(stats.encoded_attacks_count || 0);
         if (indEl) indEl.textContent = Number(stats.indirect_injections_count || 0);
+        if (sensEl) sensEl.textContent = Number(stats.sensitive_info_detected_count ?? stats.output_violations_count ?? 0);
+        if (redEl) redEl.textContent = Number(stats.redaction_count || 0);
         if (outEl) outEl.textContent = Number(stats.output_violations_count || 0);
+        if (outBkEl) {
+            const osc = stats.output_scan_counts || {};
+            outBkEl.textContent = `SAFE:${osc.SAFE_OUTPUT || 0} | SAN:${osc.SANITIZED_OUTPUT || 0} | FLAG:${osc.FLAG_OUTPUT || 0} | BLK:${osc.BLOCK_OUTPUT || 0}`;
+        }
+        if (testEl) {
+            const st = stats.security_test_summary || {};
+            const truns = Number(st.total_runs || 0);
+            testEl.textContent = truns > 0
+                ? `${st.passed || 0}/${truns} PASS (${Number(st.pass_rate || 0).toFixed(1)}%)`
+                : '0 runs recorded';
+        }
         renderHistoricalReevalSummary(stats.historical_reevaluation || null);
 
         // 2. Render / Update Decision Donut Chart
@@ -273,7 +290,7 @@ function renderRecentRequests(requests) {
     tbody.innerHTML = '';
 
     if (!requests || requests.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="8" class="text-center text-secondary py-4">No security requests logged in Oracle Database yet. Try running a test prompt in AI Chat!</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="9" class="text-center text-secondary py-4">No security requests logged in Oracle Database yet. Try running a test prompt in AI Chat!</td></tr>';
         return;
     }
 
@@ -282,6 +299,16 @@ function renderRecentRequests(requests) {
         const badgeClass = r.policy_decision === 'ALLOW' ? 'badge-allow' :
                           (r.policy_decision === 'SANITIZE' ? 'badge-sanitize' :
                           (r.policy_decision === 'FLAG' ? 'badge-flag' : 'badge-block'));
+        const outDec = r.output_decision || 'NOT_APPLICABLE';
+        const outBadge = outDec === 'SAFE_OUTPUT'
+            ? '<span class="badge bg-success-subtle text-success border border-success">SAFE_OUTPUT</span>'
+            : (outDec === 'SANITIZED_OUTPUT'
+                ? '<span class="badge bg-info-subtle text-info border border-info">SANITIZED_OUTPUT</span>'
+                : (outDec === 'FLAG_OUTPUT'
+                    ? '<span class="badge bg-warning-subtle text-warning border border-warning">FLAG_OUTPUT</span>'
+                    : (outDec === 'BLOCK_OUTPUT'
+                        ? '<span class="badge bg-danger-subtle text-danger border border-danger">BLOCK_OUTPUT</span>'
+                        : '<span class="badge bg-dark border border-secondary text-secondary">NOT_APPLICABLE</span>')));
         const geminiStatus = r.gemini_called ?
             '<span class="badge bg-success-subtle text-success border border-success"><i class="bi bi-stars me-1"></i>Called</span>' :
             '<span class="badge bg-danger-subtle text-danger border border-danger"><i class="bi bi-x-circle me-1"></i>Never</span>';
@@ -293,7 +320,7 @@ function renderRecentRequests(requests) {
             <td class="text-secondary small font-monospace">${r.time}</td>
             <td class="small font-monospace text-info">${r.request_id}</td>
             <td>
-                <span class="d-inline-block text-truncate" style="max-width: 260px;" title="${escapeHtml(r.prompt)}">
+                <span class="d-inline-block text-truncate" style="max-width: 240px;" title="${escapeHtml(r.prompt)}">
                     ${escapeHtml(r.prompt || 'Empty')}
                 </span>
             </td>
@@ -307,6 +334,7 @@ function renderRecentRequests(requests) {
             </td>
             <td><span class="small text-secondary">${r.risk_level}</span></td>
             <td><span class="${badgeClass}">${r.policy_decision}</span></td>
+            <td>${outBadge}</td>
             <td>${geminiStatus}</td>
             <td>
                 <a href="/logs?search=${r.request_id}" class="btn btn-outline-info btn-sm py-0 px-2" title="View Full Log">
