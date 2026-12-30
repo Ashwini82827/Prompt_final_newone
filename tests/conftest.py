@@ -240,9 +240,18 @@ class InMemoryAuditOracle:
             else 0.0
         )
         risk_dist = {"LOW": 0, "MEDIUM": 0, "HIGH": 0, "CRITICAL": 0}
+        encoded_cnt = 0
+        indirect_cnt = 0
         for r in self.requests:
             if r["risk_level"] in risk_dist:
                 risk_dist[r["risk_level"]] += 1
+            rules_txt = " ".join(str(x).lower() for x in (r.get("triggered_rules") or []))
+            if "obfuscation:" in rules_txt or "encoded_payloads" in rules_txt or "multi_layer" in rules_txt:
+                encoded_cnt += 1
+            if "indirect" in rules_txt or "[external:" in rules_txt or (
+                r.get("source_app") == "FILE_UPLOAD" and r.get("policy_decision") in ("BLOCK", "FLAG", "REJECTED")
+            ):
+                indirect_cnt += 1
         return enrich_dashboard_stats_rates({
             "total_requests": total,
             "allowed_requests": allows,
@@ -253,6 +262,9 @@ class InMemoryAuditOracle:
             "rejected_requests": rejected,
             "other_requests": other,
             "gemini_calls": gem_calls,
+            "encoded_attacks_count": encoded_cnt,
+            "indirect_injections_count": indirect_cnt,
+            "output_violations_count": len(self.output_security_logs),
             "average_risk_score": avg_risk,
             "decision_distribution": {
                 "ALLOW": allows,

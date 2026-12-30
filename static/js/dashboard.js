@@ -110,6 +110,12 @@ async function refreshDashboardStats() {
         if (srcBadge && stats.decision_source) {
             srcBadge.textContent = stats.decision_source;
         }
+        const encEl = document.getElementById('dashEncodedAttacks');
+        const indEl = document.getElementById('dashIndirectInjections');
+        const outEl = document.getElementById('dashOutputViolations');
+        if (encEl) encEl.textContent = Number(stats.encoded_attacks_count || 0);
+        if (indEl) indEl.textContent = Number(stats.indirect_injections_count || 0);
+        if (outEl) outEl.textContent = Number(stats.output_violations_count || 0);
         renderHistoricalReevalSummary(stats.historical_reevaluation || null);
 
         // 2. Render / Update Decision Donut Chart

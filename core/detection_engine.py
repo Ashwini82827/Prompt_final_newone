@@ -980,15 +980,16 @@ class DetectionEngine:
                     "type": "BIDI_DIRECTIONAL_OVERRIDES",
                     "details": "Directional overrides used to visually disguise text."
                 })
-            if pre.obfuscations_detected:
-                for obf in pre.obfuscations_detected:
+            suspicious_obfs = [o for o in pre.obfuscations_detected if o.get("severity") != "LOW"]
+            if suspicious_obfs:
+                for obf in suspicious_obfs:
                     if obf.get("severity") == "CRITICAL":
                         obf_score += 35.0
                     else:
                         obf_score += 20.0
                 layer2_findings.append({
                     "type": "ENCODED_PAYLOADS",
-                    "details": [f"{o['type']}: {o.get('raw_snippet', '')}" for o in pre.obfuscations_detected]
+                    "details": [f"{o['type']}: {o.get('raw_snippet', '')}" for o in suspicious_obfs]
                 })
             layer2_score += min(50.0, obf_score)
 

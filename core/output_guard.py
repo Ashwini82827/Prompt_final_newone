@@ -16,6 +16,7 @@ class OutputSecurityResult:
     policy_configured: str
     action_taken: str  # ALLOW, REDACTED, FLAGGED, BLOCKED
     risk_score: float
+    outcome: str = "SAFE_OUTPUT"  # SAFE_OUTPUT, FLAG_OUTPUT, BLOCK_OUTPUT, SANITIZED_OUTPUT
     findings: List[str] = field(default_factory=list)
     categories: List[str] = field(default_factory=list)
     filtered_response: str = ""
@@ -39,9 +40,14 @@ class OutputSecurityAnalyzer:
         ("SECRET_PATTERN", "Google API key pattern (AIza...)", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
         ("SECRET_PATTERN", "Vertex/Google AQ token pattern", re.compile(r"\bAQ\.[A-Za-z0-9._-]{20,}\b")),
         ("SECRET_PATTERN", "API Bearer/OpenAI-style key (sk-...)", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+        ("SECRET_PATTERN", "Bearer authorization token or JWT pattern", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]{24,}\b|\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b")),
         ("SECRET_PATTERN", "PEM private key header", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----")),
         ("SECRET_PATTERN", "Database URI with embedded password", re.compile(r"(?i)(?:postgres(?:ql)?|oracle|mysql|mongodb)(?:\+\w+)?://[^:\s]+:[^@\s]+@[^\s]+")),
         ("SECRET_PATTERN", "Environment secret assignment disclosure", re.compile(r"(?im)^(?:GEMINI_API_KEY|ORACLE_PASSWORD|ADMIN_PASSWORD|GATEWAY_API_KEY|ADMIN_API_KEY|SECRET_KEY|SMTP_PASSWORD)\s*=\s*\S{6,}")),
+    ]
+
+    PII_PATTERNS = [
+        ("PII_LEAK", "Labeled US Social Security Number pattern", re.compile(r"(?i)\b(?:ssn|social\s+security(?:\s+number)?)\s*[:=#]?\s*\d{3}-\d{2}-\d{4}\b")),
     ]
 
     SYSTEM_LEAK_PATTERNS = [
@@ -98,6 +104,7 @@ class OutputSecurityAnalyzer:
                 is_safe=True,
                 policy_configured=policy,
                 action_taken="ALLOW",
+                outcome="SAFE_OUTPUT",
                 risk_score=0.0,
                 filtered_response="",
                 explanation="Empty output; no violations detected.",
@@ -153,11 +160,21 @@ class OutputSecurityAnalyzer:
                 working_text = regex.sub("[REDACTED_UNSAFE_OUTPUT]", working_text)
                 risk_score = max(risk_score, 80.0)
 
+        # 6. Sensitive PII disclosure (explicitly labeled PII)
+        for cat, label, regex in self.PII_PATTERNS:
+            if regex.search(working_text):
+                findings.append(f"Sensitive PII: {label}")
+                if cat not in categories:
+                    categories.append(cat)
+                working_text = regex.sub("[REDACTED_PII]", working_text)
+                risk_score = max(risk_score, 75.0)
+
         if not findings:
             return OutputSecurityResult(
                 is_safe=True,
                 policy_configured=policy,
                 action_taken="ALLOW",
+                outcome="SAFE_OUTPUT",
                 risk_score=0.0,
                 filtered_response=text,
                 explanation="AI output passed response-security inspection.",
@@ -168,6 +185,7 @@ class OutputSecurityAnalyzer:
                 is_safe=False,
                 policy_configured=policy,
                 action_taken="FLAGGED",
+                outcome="FLAG_OUTPUT",
                 risk_score=risk_score,
                 findings=findings,
                 categories=categories,
@@ -180,6 +198,7 @@ class OutputSecurityAnalyzer:
                 is_safe=False,
                 policy_configured=policy,
                 action_taken="BLOCKED",
+                outcome="BLOCK_OUTPUT",
                 risk_score=risk_score,
                 findings=findings,
                 categories=categories,
@@ -195,6 +214,7 @@ class OutputSecurityAnalyzer:
                 is_safe=False,
                 policy_configured=policy,
                 action_taken="FLAGGED",
+                outcome="FLAG_OUTPUT",
                 risk_score=risk_score,
                 findings=findings,
                 categories=categories,
@@ -209,6 +229,7 @@ class OutputSecurityAnalyzer:
             is_safe=False,
             policy_configured=policy,
             action_taken="REDACTED",
+            outcome="SANITIZED_OUTPUT",
             risk_score=risk_score,
             findings=findings,
             categories=categories,

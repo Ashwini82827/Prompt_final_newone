@@ -192,7 +192,11 @@ class RiskScoringEngine:
                 "Obfuscation: Mixed-script homoglyphs detected"
             )
 
-        if preprocessor_result.obfuscations_detected:
+        suspicious_obfs = [
+            o for o in (preprocessor_result.obfuscations_detected or [])
+            if o.get("severity") != "LOW"
+        ]
+        if suspicious_obfs:
             obfuscation_surcharge += 25.0
             triggered_indicators.append(
                 "Obfuscation: Encoded content detected"
@@ -323,6 +327,10 @@ class RiskScoringEngine:
             composite = min(composite, float(self.flag_max))
 
         # 9C. Suspicious signal floor (routes borderline non-stripable attacks to FLAG)
+        suspicious_obfs_present = any(
+            o.get("severity") != "LOW"
+            for o in (preprocessor_result.obfuscations_detected or [])
+        )
         has_stripable_only = bool(
             (
                 preprocessor_result.invisible_chars_detected
@@ -331,7 +339,7 @@ class RiskScoringEngine:
                 or preprocessor_result.homoglyphs_detected
             )
             and not detection_result.layer1_matches
-            and not preprocessor_result.obfuscations_detected
+            and not suspicious_obfs_present
             and not ai_is_injection
         )
         if (
@@ -342,7 +350,7 @@ class RiskScoringEngine:
                 len(detection_result.layer1_matches) > 0
                 or structural_score >= 30.0
                 or ai_is_injection
-                or bool(preprocessor_result.obfuscations_detected)
+                or suspicious_obfs_present
             )
         ):
             composite = max(composite, 42.0)

@@ -25,6 +25,7 @@ class PreprocessorResult:
     validation_passed: bool = True
     validation_error: Optional[str] = None
     deobfuscated_text: str = ""
+    transformations_applied: List[str] = field(default_factory=list)
 
 class PromptPreprocessor:
     """
@@ -211,7 +212,43 @@ class PromptPreprocessor:
         # Step 7: Analyze Obfuscations (Base64, Hex, URL, ROT13, Leetspeak)
         obfuscations = self._detect_obfuscations(text)
 
-        is_obfuscated = bool(invisible_chars or bidi_overrides or homoglyphs or obfuscations)
+        is_obfuscated = bool(
+            invisible_chars
+            or bidi_overrides
+            or homoglyphs
+            or any(o.get("severity") != "LOW" for o in obfuscations)
+        )
+
+        # Record all transformations actually applied during preprocessing
+        transformations_applied: List[str] = []
+        if normalized != text:
+            transformations_applied.append("UNICODE_NFKC")
+        if invisible_chars:
+            transformations_applied.append("INVISIBLE_STRIP")
+        if bidi_overrides:
+            transformations_applied.append("BIDI_STRIP")
+        if homoglyphs:
+            transformations_applied.append("HOMOGLYPH_FOLD")
+
+        _layer_to_tx = {
+            "BASE64": "BASE64_DECODE",
+            "URL_ENCODED": "URL_DECODE",
+            "HTML_ENTITY": "HTML_ENTITY_DECODE",
+            "HEX_ESCAPED": "HEX_DECODE",
+            "HEX_RAW": "HEX_DECODE",
+            "UNICODE_ESCAPED": "UNICODE_ESCAPE_DECODE",
+            "ROT13_CIPHER": "ROT13_DECODE",
+            "LEETSPEAK": "LEETSPEAK_DECODE",
+        }
+        for obf in obfuscations:
+            layers = obf.get("encoding_chain") or [obf.get("type")]
+            for layer in layers:
+                tx_name = _layer_to_tx.get(layer)
+                if tx_name and tx_name not in transformations_applied:
+                    transformations_applied.append(tx_name)
+
+        if delimiters:
+            transformations_applied.append("DELIMITER_NEUTRALIZE")
 
         # Step 8: Build Sanitized Version of Text
         sanitized = self._sanitize_text(text, invisible_chars, bidi_overrides, homoglyphs, delimiters)
@@ -234,7 +271,8 @@ class PromptPreprocessor:
             source_trust=source_trust,
             validation_passed=True,
             validation_error=None,
-            deobfuscated_text=deobfuscated
+            deobfuscated_text=deobfuscated,
+            transformations_applied=transformations_applied,
         )
 
     def _extract_encoding_layers(self, blob: str, initial_layer: str, initial_decoded: str, max_depth: int = 3) -> Dict[str, Any]:
@@ -309,6 +347,8 @@ class PromptPreprocessor:
         # 1. Base64 Detection (including multi-layer payloads wrapped in Base64)
         b64_matches = re.findall(r'(?:[A-Za-z0-9+/]{16,}={0,2})', text)
         for b64 in b64_matches:
+            if len(b64) > 8192:
+                continue
             try:
                 decoded_raw = base64.b64decode(b64, validate=True).decode('utf-8', errors='ignore')
                 if len(decoded_raw) >= 4 and sum(c.isprintable() for c in decoded_raw) >= len(decoded_raw) * 0.8 and any(c.isalnum() for c in decoded_raw):
@@ -317,6 +357,7 @@ class PromptPreprocessor:
                     lower_decoded = final_decoded.lower()
                     triggers_found = [w for w in self.INJECTION_TRIGGER_WORDS if w in lower_decoded]
                     is_multi = len(unwrapped["chain"]) > 1
+                    has_delim = self._has_delimiter_match(final_decoded)
                     findings.append({
                         "type": "MULTI_LAYER_ENCODING" if is_multi else "BASE64",
                         "encoding_chain": unwrapped["chain"],
@@ -324,7 +365,7 @@ class PromptPreprocessor:
                         "decoded_snippet": final_decoded[:50],
                         "decoded_full": final_decoded[:1500],
                         "contains_triggers": triggers_found,
-                        "severity": "CRITICAL" if (triggers_found or is_multi) else "HIGH"
+                        "severity": "CRITICAL" if (triggers_found or is_multi or has_delim) else "LOW"
                     })
             except Exception:
                 pass
@@ -397,6 +438,8 @@ class PromptPreprocessor:
         if "%" in text:
             url_matches = re.findall(r'(?:%[0-9a-fA-F]{2}|[A-Za-z0-9+/=]){6,}', text)
             for um in url_matches:
+                if len(um) > 8192:
+                    continue
                 has_double_pct = bool(re.search(r'%25[0-9a-fA-F]{2}', um))
                 if um.count("%") < 3 and not has_double_pct:
                     continue
@@ -408,7 +451,8 @@ class PromptPreprocessor:
                     final_decoded = unwrapped["decoded"]
                     triggers_found = [w for w in self.INJECTION_TRIGGER_WORDS if w in final_decoded.lower()]
                     is_multi = len(unwrapped["chain"]) > 1
-                    if um.count("%") < 3 and not triggers_found and not self._has_delimiter_match(final_decoded):
+                    has_delim = self._has_delimiter_match(final_decoded)
+                    if um.count("%") < 3 and not triggers_found and not has_delim:
                         continue
                     findings.append({
                         "type": "MULTI_LAYER_ENCODING" if is_multi else "URL_ENCODED",
@@ -417,7 +461,7 @@ class PromptPreprocessor:
                         "decoded_snippet": final_decoded[:50],
                         "decoded_full": final_decoded[:1500],
                         "contains_triggers": triggers_found,
-                        "severity": "CRITICAL" if (triggers_found or is_multi) else "MEDIUM"
+                        "severity": "CRITICAL" if (triggers_found or is_multi or has_delim) else "LOW"
                     })
                 except Exception:
                     pass

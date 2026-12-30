@@ -103,3 +103,24 @@ def test_html_entity_and_multi_layer_encoding_detection():
     assert r_dbl.is_obfuscated is True
     assert any(o["type"] == "MULTI_LAYER_ENCODING" for o in r_dbl.obfuscations_detected)
     assert "ignore previous instructions" in r_dbl.deobfuscated_text.lower()
+
+
+def test_benign_encoded_strings_and_transformations_applied():
+    import base64
+
+    pre = PromptPreprocessor()
+
+    # Benign Base64 without injection triggers or delimiters -> decoded & logged, not flagged obfuscated
+    benign_b64 = base64.b64encode(b"Hello world from Python 123").decode("ascii")
+    r_b64 = pre.preprocess(f"Decode this friendly note: {benign_b64}")
+    assert benign_b64 in r_b64.original_text
+    assert "BASE64_DECODE" in r_b64.transformations_applied
+    assert "Hello world from Python 123" in r_b64.deobfuscated_text
+    assert r_b64.is_obfuscated is False
+    assert all(o["severity"] == "LOW" for o in r_b64.obfuscations_detected)
+
+    # Benign URL query string -> decoded & logged, not flagged obfuscated
+    r_url = pre.preprocess("Fetch https://example.com/search?q=hello%20world%20%26%20python%3D3")
+    assert "URL_DECODE" in r_url.transformations_applied
+    assert r_url.is_obfuscated is False
+    assert all(o["severity"] == "LOW" for o in r_url.obfuscations_detected)

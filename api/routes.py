@@ -61,7 +61,7 @@ def _apply_output_security(request_id: str, source_app: str, raw_text: str):
     """Run OutputSecurityAnalyzer on LLM text and persist separate output audit log."""
     guard = getattr(current_app, "output_guard", None)
     if not guard or not raw_text:
-        return raw_text, {"checked": False, "action_taken": "ALLOW", "findings": [], "risk_score": 0.0}
+        return raw_text, {"checked": False, "action_taken": "ALLOW", "outcome": "SAFE_OUTPUT", "findings": [], "risk_score": 0.0}
 
     policy = str(current_app.config.get("OUTPUT_SECURITY_POLICY", guard.default_policy or "REDACT")).upper()
     out_res = guard.inspect_output(raw_text, policy_override=policy)
@@ -87,6 +87,7 @@ def _apply_output_security(request_id: str, source_app: str, raw_text: str):
         "is_safe": out_res.is_safe,
         "policy": out_res.policy_configured,
         "action_taken": out_res.action_taken,
+        "outcome": getattr(out_res, "outcome", "SAFE_OUTPUT"),
         "risk_score": out_res.risk_score,
         "categories": out_res.categories,
         "findings": out_res.findings,
@@ -424,6 +425,7 @@ def analyze_prompt_endpoint():
         "details": {
             "char_count": decision.preprocessor_result.char_count,
             "is_obfuscated": decision.preprocessor_result.is_obfuscated,
+            "transformations_applied": list(getattr(decision.preprocessor_result, "transformations_applied", []) or []),
             "layer1_rule_hits": len(
                 decision.detection_result.layer1_matches
             ),
@@ -690,11 +692,18 @@ def gateway_endpoint():
                     metadata=dict(output_security_meta or {}),
                 )
             else:
-                llm_error = (
+                raw_err = (
                     llm_result.get("error", "Unknown Gemini error.")
                     if isinstance(llm_result, dict)
                     else "Invalid response from Gemini service."
                 )
+                t_out = time.perf_counter()
+                llm_error, output_security_meta = _apply_output_security(
+                    request_id=request_id,
+                    source_app=source_app,
+                    raw_text=str(raw_err),
+                )
+                out_ms = round((time.perf_counter() - t_out) * 1000.0, 2)
                 response_status = "LLM_ERROR"
                 broker.emit(
                     request_id,
@@ -705,13 +714,22 @@ def gateway_endpoint():
                     next_destination="Final Response and Security Logging",
                     metadata={"gemini_called": True, "llm_error": llm_error},
                 )
+                err_out_status = (
+                    "BLOCKED"
+                    if output_security_meta and output_security_meta.get("action_taken") == "BLOCKED"
+                    else "COMPLETED"
+                )
                 broker.emit(
                     request_id,
                     "OUTPUT_GUARD",
-                    "SKIPPED",
-                    "Skipped because Gemini returned an error instead of generated output.",
-                    duration_ms=0.0,
-                    metadata={"checked": False, "reason": "LLM_ERROR"},
+                    err_out_status,
+                    (
+                        f"Output Security Guard inspected Gemini error message: safe={output_security_meta.get('is_safe', True)}, outcome={output_security_meta.get('outcome', 'SAFE_OUTPUT')}."
+                    ),
+                    duration_ms=out_ms,
+                    next_destination="Final Response and Security Logging",
+                    findings=list(output_security_meta.get("findings") or []),
+                    metadata=dict(output_security_meta or {}, reason="LLM_ERROR_INSPECTED"),
                 )
 
         except Exception as exc:
@@ -719,7 +737,13 @@ def gateway_endpoint():
             current_app.logger.exception(
                 "Gemini request failed."
             )
-            llm_error = str(exc)
+            t_out = time.perf_counter()
+            llm_error, output_security_meta = _apply_output_security(
+                request_id=request_id,
+                source_app=source_app,
+                raw_text=str(exc),
+            )
+            out_ms = round((time.perf_counter() - t_out) * 1000.0, 2)
             response_status = "LLM_ERROR"
             broker.emit(
                 request_id,
@@ -730,13 +754,22 @@ def gateway_endpoint():
                 next_destination="Final Response and Security Logging",
                 metadata={"gemini_called": True, "llm_error": llm_error},
             )
+            err_out_status = (
+                "BLOCKED"
+                if output_security_meta and output_security_meta.get("action_taken") == "BLOCKED"
+                else "COMPLETED"
+            )
             broker.emit(
                 request_id,
                 "OUTPUT_GUARD",
-                "SKIPPED",
-                "Skipped because Gemini raised an exception before producing output.",
-                duration_ms=0.0,
-                metadata={"checked": False, "reason": "LLM_EXCEPTION"},
+                err_out_status,
+                (
+                    f"Output Security Guard inspected Gemini exception message: safe={output_security_meta.get('is_safe', True)}, outcome={output_security_meta.get('outcome', 'SAFE_OUTPUT')}."
+                ),
+                duration_ms=out_ms,
+                next_destination="Final Response and Security Logging",
+                findings=list(output_security_meta.get("findings") or []),
+                metadata=dict(output_security_meta or {}, reason="LLM_EXCEPTION_INSPECTED"),
             )
 
         if merged["sanitization_applied"]:
@@ -986,6 +1019,7 @@ def gateway_endpoint():
         "details": {
             "char_count": decision.preprocessor_result.char_count,
             "is_obfuscated": decision.preprocessor_result.is_obfuscated,
+            "transformations_applied": list(getattr(decision.preprocessor_result, "transformations_applied", []) or []),
             "layer1_rule_hits": len(decision.detection_result.layer1_matches),
             "layer2_structural_score": decision.detection_result.layer2_score,
             "layer3_ml_score": decision.detection_result.layer3_ml_score,
@@ -1407,14 +1441,23 @@ def approve_request_endpoint():
                     else "APPROVED_AND_COMPLETED"
                 )
             else:
-                llm_error = (
+                raw_err = (
                     llm_res.get("error", "Unknown Gemini error.")
                     if isinstance(llm_res, dict)
                     else "Invalid Gemini response."
                 )
+                llm_error, output_security_meta = _apply_output_security(
+                    request_id=request_id,
+                    source_app=str(record.get("source_app") or "APPROVAL_QUEUE"),
+                    raw_text=str(raw_err),
+                )
                 resp_status = "APPROVED_LLM_ERROR"
         except Exception as exc:
-            llm_error = str(exc)
+            llm_error, output_security_meta = _apply_output_security(
+                request_id=request_id,
+                source_app=str(record.get("source_app") or "APPROVAL_QUEUE"),
+                raw_text=str(exc),
+            )
             resp_status = "APPROVED_LLM_ERROR"
 
         reviewer = session.get("admin_user") or "admin"

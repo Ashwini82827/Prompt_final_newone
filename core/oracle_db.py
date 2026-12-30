@@ -1456,6 +1456,9 @@ class OracleDatabaseManager:
             "other_requests": 0,
             "average_risk_score": 0.0,
             "gemini_calls": 0,
+            "encoded_attacks_count": 0,
+            "indirect_injections_count": 0,
+            "output_violations_count": 0,
             "interception_count": 0,
             "safe_pass_count": 0,
             "threat_interception_rate": 0.0,
@@ -1564,6 +1567,39 @@ class OracleDatabaseManager:
                             stats["risk_distribution"][
                                 r[0]
                             ] = int(r[1])
+
+                    # Attack-vector & output-guard telemetry from persisted audit records.
+                    try:
+                        cursor.execute("""
+                            SELECT
+                                SUM(
+                                    CASE WHEN LOWER(DBMS_LOB.SUBSTR(TRIGGERED_RULES, 1500, 1)) LIKE '%obfuscation:%'
+                                        OR LOWER(DBMS_LOB.SUBSTR(TRIGGERED_RULES, 1500, 1)) LIKE '%encoded_payloads%'
+                                        OR LOWER(DBMS_LOB.SUBSTR(TRIGGERED_RULES, 1500, 1)) LIKE '%multi_layer%'
+                                    THEN 1 ELSE 0 END
+                                ),
+                                SUM(
+                                    CASE WHEN LOWER(DBMS_LOB.SUBSTR(TRIGGERED_RULES, 1500, 1)) LIKE '%indirect%'
+                                        OR LOWER(DBMS_LOB.SUBSTR(TRIGGERED_RULES, 1500, 1)) LIKE '%[external:%'
+                                        OR (SOURCE_APP = 'FILE_UPLOAD' AND POLICY_DECISION IN ('BLOCK', 'FLAG', 'REJECTED'))
+                                    THEN 1 ELSE 0 END
+                                )
+                            FROM SECURITY_REQUESTS
+                        """)
+                        vec_row = cursor.fetchone()
+                        if vec_row:
+                            stats["encoded_attacks_count"] = int(vec_row[0] or 0)
+                            stats["indirect_injections_count"] = int(vec_row[1] or 0)
+                    except Exception:
+                        pass
+
+                    try:
+                        cursor.execute("SELECT COUNT(*) FROM OUTPUT_SECURITY_LOGS")
+                        out_row = cursor.fetchone()
+                        if out_row:
+                            stats["output_violations_count"] = int(out_row[0] or 0)
+                    except Exception:
+                        pass
 
                     # Last 24 hours.
                     cursor.execute("""

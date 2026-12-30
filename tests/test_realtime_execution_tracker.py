@@ -240,7 +240,8 @@ def test_realtime_trace_10_gemini_failure_honestly_reported(isolated_app, isolat
     trace = isolated_client.get(f"/api/traces/{req_id}").get_json()["trace"]
     stages = _stage_map(trace)
     assert stages["DOWNSTREAM_EXEC"]["status"] == "FAILED"
-    assert stages["OUTPUT_GUARD"]["status"] == "SKIPPED"
+    assert stages["OUTPUT_GUARD"]["status"] == "COMPLETED"
+    assert stages["OUTPUT_GUARD"]["metadata"]["reason"] == "LLM_ERROR_INSPECTED"
 
 
 def test_realtime_trace_11_oracle_unavailable_reported_as_failed(isolated_app, isolated_client, monkeypatch):
