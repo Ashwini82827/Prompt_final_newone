@@ -18,6 +18,7 @@ from core.email_service import EmailNotificationService
 from core.output_guard import OutputSecurityAnalyzer
 from core.execution_events import ExecutionEventBroker
 from core.historical_reevaluator import HistoricalReevaluator
+from core.conversation_guard import ConversationSecurityGuard
 
 from api.auth import ensure_browser_session, is_admin_authenticated
 from api.routes import api_bp
@@ -83,7 +84,9 @@ def create_app():
             int_keys = {
                 "THRESHOLD_ALLOW_MAX", "THRESHOLD_FLAG_MAX", "THRESHOLD_BLOCK_MIN",
                 "RATE_LIMIT_PER_MINUTE", "MAX_CONTENT_LENGTH", "GEMINI_TIMEOUT_MS", "SMTP_PORT",
-                "SESSION_LIFETIME_MINUTES",
+                "SESSION_LIFETIME_MINUTES", "SMTP_TIMEOUT_SECONDS", "NOTIFY_CRITICAL_RISK_MIN",
+                "REPEATED_SUSPICIOUS_THRESHOLD", "REPEATED_SUSPICIOUS_WINDOW_SECONDS",
+                "ALERT_COOLDOWN_SECONDS",
             }
             bool_keys = {
                 "AUTO_APPROVE_FLAGGED", "PRIVACY_LOG_FULL_PROMPT",
@@ -184,6 +187,11 @@ def create_app():
             "OUTPUT_CUSTOM_SECRET_PATTERNS", Config.OUTPUT_CUSTOM_SECRET_PATTERNS
         ),
     )
+    conversation_guard = ConversationSecurityGuard(
+        preprocessor=preprocessor,
+        detection_engine=detection_engine,
+        risk_scorer=risk_scorer,
+    )
     event_broker = ExecutionEventBroker(max_traces=200)
     historical_reevaluator = HistoricalReevaluator(
         oracle_db=oracle_db,
@@ -206,6 +214,7 @@ def create_app():
     app.file_analyzer = file_analyzer
     app.email_service = email_service
     app.output_guard = output_guard
+    app.conversation_guard = conversation_guard
     app.event_broker = event_broker
     app.historical_reevaluator = historical_reevaluator
 

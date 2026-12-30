@@ -319,7 +319,15 @@ class OracleDatabaseManager:
                     OUTPUT_DECISION VARCHAR2(30)
                         DEFAULT 'NOT_APPLICABLE',
                     REDACTION_STATUS VARCHAR2(40)
-                        DEFAULT 'NONE'
+                        DEFAULT 'NONE',
+                    SESSION_REF VARCHAR2(64),
+                    CONVERSATION_ID VARCHAR2(64),
+                    CONTENT_SOURCE VARCHAR2(64) DEFAULT 'USER_PROMPT',
+                    TRUST_LEVEL VARCHAR2(40) DEFAULT 'UNTRUSTED_USER',
+                    CONFIG_VERSION VARCHAR2(64),
+                    MULTITURN_RISK NUMBER(5,2) DEFAULT 0,
+                    MEMORY_STATUS VARCHAR2(30) DEFAULT 'NONE',
+                    EXPLAINABILITY_JSON CLOB
                 )
             """,
 
@@ -334,7 +342,10 @@ class OracleDatabaseManager:
                     RISK_SCORE NUMBER(5,2) DEFAULT 0,
                     POLICY_DECISION VARCHAR2(20)
                         DEFAULT 'ALLOW',
-                    LLM_MODEL VARCHAR2(100)
+                    LLM_MODEL VARCHAR2(100),
+                    SESSION_REF VARCHAR2(64),
+                    OWNER_USER VARCHAR2(80),
+                    MEMORY_VERIFIED NUMBER(1) DEFAULT 1
                 )
             """,
 
@@ -366,13 +377,15 @@ class OracleDatabaseManager:
             "NOTIFICATION_LOGS": """
                 CREATE TABLE NOTIFICATION_LOGS (
                     NOTIFICATION_ID VARCHAR2(64) PRIMARY KEY,
-                    SENT_AT TIMESTAMP
-                        DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                    CREATED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                    SENT_AT TIMESTAMP,
                     EVENT_TYPE VARCHAR2(50) NOT NULL,
                     REQUEST_ID VARCHAR2(64),
                     RECIPIENT VARCHAR2(250) NOT NULL,
                     SUBJECT VARCHAR2(300) NOT NULL,
                     STATUS VARCHAR2(30) NOT NULL,
+                    ATTEMPT_COUNT NUMBER(5) DEFAULT 1 NOT NULL,
+                    FAILURE_CATEGORY VARCHAR2(50),
                     ERROR_MESSAGE VARCHAR2(500)
                 )
             """,
@@ -507,6 +520,35 @@ class OracleDatabaseManager:
                     LINKED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
                     RUN_ID VARCHAR2(64) NOT NULL
                 )
+            """,
+
+            "CONFIG_AUDIT_LOGS": """
+                CREATE TABLE CONFIG_AUDIT_LOGS (
+                    AUDIT_ID VARCHAR2(64) PRIMARY KEY,
+                    CHANGED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                    CHANGED_BY VARCHAR2(80) NOT NULL,
+                    TARGET_TYPE VARCHAR2(30) NOT NULL,
+                    CONFIG_KEY VARCHAR2(100) NOT NULL,
+                    OLD_VALUE VARCHAR2(500),
+                    NEW_VALUE VARCHAR2(500),
+                    REASON VARCHAR2(300)
+                )
+            """,
+
+            "CONVERSATION_SECURITY_LOGS": """
+                CREATE TABLE CONVERSATION_SECURITY_LOGS (
+                    CONV_EVENT_ID VARCHAR2(64) PRIMARY KEY,
+                    CREATED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                    CONVERSATION_ID VARCHAR2(64) NOT NULL,
+                    SESSION_REF VARCHAR2(64),
+                    REQUEST_ID VARCHAR2(64),
+                    TURN_COUNT NUMBER(10) DEFAULT 1 NOT NULL,
+                    MULTITURN_RISK NUMBER(5,2) DEFAULT 0 NOT NULL,
+                    MEMORY_STATUS VARCHAR2(30) DEFAULT 'NONE',
+                    UNSAFE_TURNS_BLOCKED NUMBER(10) DEFAULT 0 NOT NULL,
+                    DECISION VARCHAR2(20) NOT NULL,
+                    FINDINGS CLOB
+                )
             """
         }
 
@@ -546,10 +588,28 @@ class OracleDatabaseManager:
                             "OUTPUT_SCAN_STATUS": "ALTER TABLE SECURITY_REQUESTS ADD (OUTPUT_SCAN_STATUS VARCHAR2(30) DEFAULT 'NOT_SCANNED')",
                             "OUTPUT_DECISION": "ALTER TABLE SECURITY_REQUESTS ADD (OUTPUT_DECISION VARCHAR2(30) DEFAULT 'NOT_APPLICABLE')",
                             "REDACTION_STATUS": "ALTER TABLE SECURITY_REQUESTS ADD (REDACTION_STATUS VARCHAR2(40) DEFAULT 'NONE')",
+                            "SESSION_REF": "ALTER TABLE SECURITY_REQUESTS ADD (SESSION_REF VARCHAR2(64))",
+                            "CONVERSATION_ID": "ALTER TABLE SECURITY_REQUESTS ADD (CONVERSATION_ID VARCHAR2(64))",
+                            "CONTENT_SOURCE": "ALTER TABLE SECURITY_REQUESTS ADD (CONTENT_SOURCE VARCHAR2(64) DEFAULT 'USER_PROMPT')",
+                            "TRUST_LEVEL": "ALTER TABLE SECURITY_REQUESTS ADD (TRUST_LEVEL VARCHAR2(40) DEFAULT 'UNTRUSTED_USER')",
+                            "CONFIG_VERSION": "ALTER TABLE SECURITY_REQUESTS ADD (CONFIG_VERSION VARCHAR2(64))",
+                            "MULTITURN_RISK": "ALTER TABLE SECURITY_REQUESTS ADD (MULTITURN_RISK NUMBER(5,2) DEFAULT 0)",
+                            "MEMORY_STATUS": "ALTER TABLE SECURITY_REQUESTS ADD (MEMORY_STATUS VARCHAR2(30) DEFAULT 'NONE')",
+                            "EXPLAINABILITY_JSON": "ALTER TABLE SECURITY_REQUESTS ADD (EXPLAINABILITY_JSON CLOB)",
+                        },
+                        "CHAT_HISTORY": {
+                            "SESSION_REF": "ALTER TABLE CHAT_HISTORY ADD (SESSION_REF VARCHAR2(64))",
+                            "OWNER_USER": "ALTER TABLE CHAT_HISTORY ADD (OWNER_USER VARCHAR2(80))",
+                            "MEMORY_VERIFIED": "ALTER TABLE CHAT_HISTORY ADD (MEMORY_VERIFIED NUMBER(1) DEFAULT 1)",
                         },
                         "OUTPUT_SECURITY_LOGS": {
                             "OUTCOME": "ALTER TABLE OUTPUT_SECURITY_LOGS ADD (OUTCOME VARCHAR2(30) DEFAULT 'FLAG_OUTPUT')",
                             "REDACTION_APPLIED": "ALTER TABLE OUTPUT_SECURITY_LOGS ADD (REDACTION_APPLIED NUMBER(1) DEFAULT 0)",
+                        },
+                        "NOTIFICATION_LOGS": {
+                            "CREATED_AT": "ALTER TABLE NOTIFICATION_LOGS ADD (CREATED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)",
+                            "ATTEMPT_COUNT": "ALTER TABLE NOTIFICATION_LOGS ADD (ATTEMPT_COUNT NUMBER(5) DEFAULT 1 NOT NULL)",
+                            "FAILURE_CATEGORY": "ALTER TABLE NOTIFICATION_LOGS ADD (FAILURE_CATEGORY VARCHAR2(50))",
                         },
                     }
                     for tbl_name, col_ddls in col_migrations.items():
@@ -1034,6 +1094,14 @@ class OracleDatabaseManager:
         output_scan_status: str = "NOT_SCANNED",
         output_decision: str = "NOT_APPLICABLE",
         redaction_status: str = "NONE",
+        session_ref: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        content_source: str = "USER_PROMPT",
+        trust_level: str = "UNTRUSTED_USER",
+        config_version: Optional[str] = None,
+        multiturn_risk: float = 0.0,
+        memory_status: str = "NONE",
+        explainability: Optional[Dict[str, Any]] = None,
     ) -> bool:
 
         """Save a security request to SECURITY_REQUESTS."""
@@ -1073,7 +1141,15 @@ class OracleDatabaseManager:
                 IS_APPROVED,
                 OUTPUT_SCAN_STATUS,
                 OUTPUT_DECISION,
-                REDACTION_STATUS
+                REDACTION_STATUS,
+                SESSION_REF,
+                CONVERSATION_ID,
+                CONTENT_SOURCE,
+                TRUST_LEVEL,
+                CONFIG_VERSION,
+                MULTITURN_RISK,
+                MEMORY_STATUS,
+                EXPLAINABILITY_JSON
             )
             VALUES (
                 :req_id,
@@ -1097,7 +1173,15 @@ class OracleDatabaseManager:
                 0,
                 :out_scan,
                 :out_dec,
-                :red_status
+                :red_status,
+                :sess_ref,
+                :conv_id,
+                :c_src,
+                :t_lvl,
+                :cfg_ver,
+                :mt_risk,
+                :mem_stat,
+                :expl_json
             )
         """
 
@@ -1135,6 +1219,14 @@ class OracleDatabaseManager:
                         "out_scan": (output_scan_status or "NOT_SCANNED")[:30],
                         "out_dec": (output_decision or "NOT_APPLICABLE")[:30],
                         "red_status": (redaction_status or "NONE")[:40],
+                        "sess_ref": (session_ref or "")[:64] or None,
+                        "conv_id": (conversation_id or "")[:64] or None,
+                        "c_src": (content_source or "USER_PROMPT")[:64],
+                        "t_lvl": (trust_level or "UNTRUSTED_USER")[:40],
+                        "cfg_ver": (config_version or "")[:64] or None,
+                        "mt_risk": float(multiturn_risk or 0.0),
+                        "mem_stat": (memory_status or "NONE")[:30],
+                        "expl_json": json.dumps(explainability or {}) if explainability else None,
                     })
 
                 conn.commit()
@@ -1252,7 +1344,15 @@ class OracleDatabaseManager:
                 OUTPUT_SCAN_STATUS,
                 OUTPUT_DECISION,
                 REDACTION_STATUS,
-                RESPONSE_STATUS
+                RESPONSE_STATUS,
+                CONTENT_SOURCE,
+                TRUST_LEVEL,
+                MULTITURN_RISK,
+                MEMORY_STATUS,
+                CONFIG_VERSION,
+                SESSION_REF,
+                CONVERSATION_ID,
+                EXPLAINABILITY_JSON
             FROM (
                 SELECT
                     inner_tbl.*,
@@ -1286,7 +1386,15 @@ class OracleDatabaseManager:
                         NVL(OUTPUT_SCAN_STATUS, 'NOT_SCANNED') AS OUTPUT_SCAN_STATUS,
                         NVL(OUTPUT_DECISION, 'NOT_APPLICABLE') AS OUTPUT_DECISION,
                         NVL(REDACTION_STATUS, 'NONE') AS REDACTION_STATUS,
-                        NVL(RESPONSE_STATUS, 'COMPLETED') AS RESPONSE_STATUS
+                        NVL(RESPONSE_STATUS, 'COMPLETED') AS RESPONSE_STATUS,
+                        NVL(CONTENT_SOURCE, 'USER_PROMPT') AS CONTENT_SOURCE,
+                        NVL(TRUST_LEVEL, 'UNTRUSTED_USER') AS TRUST_LEVEL,
+                        NVL(MULTITURN_RISK, 0) AS MULTITURN_RISK,
+                        NVL(MEMORY_STATUS, 'NONE') AS MEMORY_STATUS,
+                        CONFIG_VERSION,
+                        SESSION_REF,
+                        CONVERSATION_ID,
+                        DBMS_LOB.SUBSTR(EXPLAINABILITY_JSON, 2000, 1) AS EXPLAINABILITY_JSON
                     FROM SECURITY_REQUESTS
                     WHERE {where_sql}
                     ORDER BY REQUEST_TIMESTAMP DESC
@@ -1378,6 +1486,14 @@ class OracleDatabaseManager:
                             "output_decision": str(r[16] or "NOT_APPLICABLE") if len(r) > 16 else "NOT_APPLICABLE",
                             "redaction_status": str(r[17] or "NONE") if len(r) > 17 else "NONE",
                             "response_status": str(r[18] or "COMPLETED") if len(r) > 18 else "COMPLETED",
+                            "content_source": str(r[19] or "USER_PROMPT") if len(r) > 19 else "USER_PROMPT",
+                            "trust_level": str(r[20] or "UNTRUSTED_USER") if len(r) > 20 else "UNTRUSTED_USER",
+                            "multiturn_risk": float(r[21] or 0.0) if len(r) > 21 else 0.0,
+                            "memory_status": str(r[22] or "NONE") if len(r) > 22 else "NONE",
+                            "config_version": str(r[23] or "") if len(r) > 23 else "",
+                            "session_ref": str(r[24] or "") if len(r) > 24 else "",
+                            "conversation_id": str(r[25] or "") if len(r) > 25 else "",
+                            "decision_explainability": self._safe_json_obj(r[26]) if len(r) > 26 else None,
                             "original_decision": str(r[7] or "ALLOW"),
                             "original_risk_score": (
                                 float(r[5])
@@ -1513,6 +1629,11 @@ class OracleDatabaseManager:
             "encoded_attacks_count": 0,
             "indirect_injections_count": 0,
             "output_violations_count": 0,
+            "multiturn_threats_count": 0,
+            "memory_quarantined_count": 0,
+            "config_changes_count": 0,
+            "session_isolation_active": True,
+            "context_trust_breakdown": {},
             "sensitive_info_detected_count": 0,
             "redaction_count": 0,
             "pending_approvals_count": 0,
@@ -1694,6 +1815,37 @@ class OracleDatabaseManager:
                     try:
                         cursor.execute("""
                             SELECT
+                                NVL(TRUST_LEVEL, 'UNTRUSTED_USER'),
+                                COUNT(*),
+                                SUM(CASE WHEN NVL(MULTITURN_RISK, 0) > 30 THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN NVL(MEMORY_STATUS, 'NONE') IN ('MEMORY_SANITIZED', 'MEMORY_BLOCKED') THEN 1 ELSE 0 END)
+                            FROM SECURITY_REQUESTS
+                            GROUP BY NVL(TRUST_LEVEL, 'UNTRUSTED_USER')
+                        """)
+                        mt_total = 0
+                        mem_q_total = 0
+                        t_break = {}
+                        for tr in cursor.fetchall():
+                            t_break[str(tr[0] or "UNTRUSTED_USER")] = int(tr[1] or 0)
+                            mt_total += int(tr[2] or 0)
+                            mem_q_total += int(tr[3] or 0)
+                        stats["context_trust_breakdown"] = t_break
+                        stats["multiturn_threats_count"] = mt_total
+                        stats["memory_quarantined_count"] = mem_q_total
+                    except Exception:
+                        pass
+
+                    try:
+                        cursor.execute("SELECT COUNT(*) FROM CONFIG_AUDIT_LOGS")
+                        ca_row = cursor.fetchone()
+                        if ca_row:
+                            stats["config_changes_count"] = int(ca_row[0] or 0)
+                    except Exception:
+                        pass
+
+                    try:
+                        cursor.execute("""
+                            SELECT
                                 COUNT(*),
                                 SUM(
                                     CASE WHEN UPPER(NVL(CATEGORIES, ' ')) LIKE '%SECRET%'
@@ -1711,6 +1863,37 @@ class OracleDatabaseManager:
                             stats["sensitive_info_detected_count"] = int(
                                 (out_row[1] if len(out_row) > 1 else None) or out_row[0] or 0
                             )
+                    except Exception:
+                        pass
+
+                    try:
+                        cursor.execute("""
+                            SELECT
+                                NVL(TRUST_LEVEL, 'UNTRUSTED_USER'),
+                                COUNT(*),
+                                SUM(CASE WHEN NVL(MULTITURN_RISK, 0) > 30 THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN NVL(MEMORY_STATUS, 'NONE') IN ('MEMORY_SANITIZED', 'MEMORY_BLOCKED') THEN 1 ELSE 0 END)
+                            FROM SECURITY_REQUESTS
+                            GROUP BY NVL(TRUST_LEVEL, 'UNTRUSTED_USER')
+                        """)
+                        mt_total = 0
+                        mem_q_total = 0
+                        t_break = {}
+                        for tr in cursor.fetchall():
+                            t_break[str(tr[0] or "UNTRUSTED_USER")] = int(tr[1] or 0)
+                            mt_total += int(tr[2] or 0)
+                            mem_q_total += int(tr[3] or 0)
+                        stats["context_trust_breakdown"] = t_break
+                        stats["multiturn_threats_count"] = mt_total
+                        stats["memory_quarantined_count"] = mem_q_total
+                    except Exception:
+                        pass
+
+                    try:
+                        cursor.execute("SELECT COUNT(*) FROM CONFIG_AUDIT_LOGS")
+                        ca_row = cursor.fetchone()
+                        if ca_row:
+                            stats["config_changes_count"] = int(ca_row[0] or 0)
                     except Exception:
                         pass
 
@@ -1858,7 +2041,10 @@ class OracleDatabaseManager:
         content: str,
         risk_score: float = 0.0,
         policy_decision: str = "ALLOW",
-        llm_model: Optional[str] = None
+        llm_model: Optional[str] = None,
+        session_ref: Optional[str] = None,
+        owner_user: Optional[str] = None,
+        memory_verified: bool = True,
     ) -> str:
 
         message_id = f"msg_{uuid.uuid4().hex[:16]}"
@@ -1872,7 +2058,10 @@ class OracleDatabaseManager:
                 CONTENT,
                 RISK_SCORE,
                 POLICY_DECISION,
-                LLM_MODEL
+                LLM_MODEL,
+                SESSION_REF,
+                OWNER_USER,
+                MEMORY_VERIFIED
             )
             VALUES (
                 :msg_id,
@@ -1882,7 +2071,10 @@ class OracleDatabaseManager:
                 :content,
                 :risk_score,
                 :decision,
-                :model
+                :model,
+                :sess_ref,
+                :owner_usr,
+                :mem_ver
             )
         """
 
@@ -1899,7 +2091,10 @@ class OracleDatabaseManager:
                         "content": content,
                         "risk_score": float(risk_score),
                         "decision": policy_decision,
-                        "model": llm_model
+                        "model": llm_model,
+                        "sess_ref": (session_ref or "")[:64] or None,
+                        "owner_usr": (owner_user or "")[:80] or None,
+                        "mem_ver": 1 if memory_verified else 0,
                     })
 
                 conn.commit()
@@ -1913,6 +2108,37 @@ class OracleDatabaseManager:
             )
 
             return ""
+
+    def get_conversation_owner(self, conversation_id: str) -> Optional[Dict[str, Optional[str]]]:
+        """Return session/user ownership metadata for an existing conversation_id if present."""
+        if not conversation_id:
+            return None
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        SELECT SESSION_REF, OWNER_USER
+                        FROM CHAT_HISTORY
+                        WHERE CONVERSATION_ID = :conv_id
+                          AND (SESSION_REF IS NOT NULL OR OWNER_USER IS NOT NULL)
+                        FETCH FIRST 1 ROWS ONLY
+                    """, {"conv_id": conversation_id})
+                    row = cursor.fetchone()
+                    if row:
+                        return {"session_ref": row[0], "owner_user": row[1]}
+                    cursor.execute("""
+                        SELECT SESSION_REF, NULL
+                        FROM SECURITY_REQUESTS
+                        WHERE CONVERSATION_ID = :conv_id
+                          AND SESSION_REF IS NOT NULL
+                        FETCH FIRST 1 ROWS ONLY
+                    """, {"conv_id": conversation_id})
+                    row2 = cursor.fetchone()
+                    if row2:
+                        return {"session_ref": row2[0], "owner_user": None}
+            return None
+        except Exception:
+            return None
 
     def get_chat_history(
         self,
@@ -1932,7 +2158,8 @@ class OracleDatabaseManager:
                 MSG_CONTENT,
                 RISK_SCORE,
                 POLICY_DECISION,
-                LLM_MODEL
+                LLM_MODEL,
+                NVL(MEMORY_VERIFIED, 1)
             FROM (
                 SELECT
                     MESSAGE_ID,
@@ -1946,7 +2173,8 @@ class OracleDatabaseManager:
                     ) AS MSG_CONTENT,
                     RISK_SCORE,
                     POLICY_DECISION,
-                    LLM_MODEL
+                    LLM_MODEL,
+                    MEMORY_VERIFIED
                 FROM CHAT_HISTORY
                 WHERE CONVERSATION_ID = :conv_id
                 ORDER BY MESSAGE_TIMESTAMP ASC
@@ -1978,7 +2206,8 @@ class OracleDatabaseManager:
                                 if r[4] is not None else 0.0
                             ),
                             "policy_decision": r[5],
-                            "model": r[6]
+                            "model": r[6],
+                            "memory_verified": bool(r[7]) if len(r) > 7 else True,
                         }
                         for r in rows
                     ]
@@ -2170,6 +2399,180 @@ class OracleDatabaseManager:
             except Exception:
                 return str(val)
         return str(val)
+
+    @classmethod
+    def _safe_json_obj(cls, val) -> Optional[Dict[str, Any]]:
+        txt = cls._read_lob(val).strip()
+        if not txt:
+            return None
+        try:
+            parsed = json.loads(txt)
+            return parsed if isinstance(parsed, dict) else {"value": parsed}
+        except Exception:
+            return None
+
+    def log_config_change(
+        self,
+        changed_by: str,
+        target_type: str,
+        config_key: str,
+        old_value: Any,
+        new_value: Any,
+        reason: str = "",
+    ) -> bool:
+        """Record an auditable administrator configuration or rule change (masks sensitive keys)."""
+        secret_tokens = ("KEY", "PASSWORD", "SECRET", "TOKEN")
+        u_key = str(config_key or "").upper()
+        is_secret = any(st in u_key for st in secret_tokens)
+        safe_old = "[MASKED]" if is_secret else str(old_value if old_value is not None else "")[:500]
+        safe_new = "[MASKED]" if is_secret else str(new_value if new_value is not None else "")[:500]
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        INSERT INTO CONFIG_AUDIT_LOGS (
+                            AUDIT_ID, CHANGED_AT, CHANGED_BY, TARGET_TYPE,
+                            CONFIG_KEY, OLD_VALUE, NEW_VALUE, REASON
+                        ) VALUES (
+                            :aid, CURRENT_TIMESTAMP, :cby, :ttype,
+                            :ckey, :oval, :nval, :rsn
+                        )
+                    """, {
+                        "aid": f"cfg_{uuid.uuid4().hex[:14]}",
+                        "cby": str(changed_by or "admin")[:80],
+                        "ttype": str(target_type or "SETTINGS")[:30],
+                        "ckey": str(config_key or "")[:100],
+                        "oval": safe_old or None,
+                        "nval": safe_new or None,
+                        "rsn": str(reason or "")[:300] or None,
+                    })
+                conn.commit()
+            return True
+        except Exception as e:
+            logger.debug("CONFIG_AUDIT_LOGS insert skipped cleanly: %s", e)
+            return False
+
+    def get_config_change_history(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Retrieve recent administrator configuration and rule modifications."""
+        limit = max(1, min(int(limit), 200))
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        SELECT AUDIT_ID, CHG_TS, CHANGED_BY, TARGET_TYPE,
+                               CONFIG_KEY, OLD_VALUE, NEW_VALUE, REASON
+                        FROM (
+                            SELECT AUDIT_ID,
+                                   TO_CHAR(CHANGED_AT, 'YYYY-MM-DD HH24:MI:SS') AS CHG_TS,
+                                   CHANGED_BY, TARGET_TYPE, CONFIG_KEY,
+                                   OLD_VALUE, NEW_VALUE, REASON
+                            FROM CONFIG_AUDIT_LOGS
+                            ORDER BY CHANGED_AT DESC
+                        ) WHERE ROWNUM <= :lim
+                    """, {"lim": limit})
+                    return [
+                        {
+                            "audit_id": str(r[0]),
+                            "changed_at": str(r[1] or ""),
+                            "changed_by": str(r[2] or ""),
+                            "target_type": str(r[3] or ""),
+                            "config_key": str(r[4] or ""),
+                            "old_value": str(r[5] or ""),
+                            "new_value": str(r[6] or ""),
+                            "reason": str(r[7] or ""),
+                        }
+                        for r in cursor.fetchall()
+                    ]
+        except Exception:
+            return []
+
+    def log_conversation_security_event(
+        self,
+        conversation_id: str,
+        session_ref: Optional[str],
+        request_id: str,
+        turn_count: int,
+        multiturn_risk: float,
+        memory_status: str,
+        unsafe_turns_blocked: int,
+        decision: str,
+        findings: List[str],
+    ) -> bool:
+        """Persist conversation-level multi-turn and memory security telemetry."""
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        INSERT INTO CONVERSATION_SECURITY_LOGS (
+                            CONV_EVENT_ID, CREATED_AT, CONVERSATION_ID, SESSION_REF,
+                            REQUEST_ID, TURN_COUNT, MULTITURN_RISK, MEMORY_STATUS,
+                            UNSAFE_TURNS_BLOCKED, DECISION, FINDINGS
+                        ) VALUES (
+                            :ceid, CURRENT_TIMESTAMP, :cid, :sref,
+                            :rid, :tcnt, :mtr, :mstat,
+                            :utb, :dec, :fnds
+                        )
+                    """, {
+                        "ceid": f"convsec_{uuid.uuid4().hex[:14]}",
+                        "cid": str(conversation_id or "")[:64],
+                        "sref": (session_ref or "")[:64] or None,
+                        "rid": str(request_id or "")[:64],
+                        "tcnt": int(turn_count or 1),
+                        "mtr": float(multiturn_risk or 0.0),
+                        "mstat": str(memory_status or "NONE")[:30],
+                        "utb": int(unsafe_turns_blocked or 0),
+                        "dec": str(decision or "ALLOW")[:20],
+                        "fnds": json.dumps(findings or []),
+                    })
+                conn.commit()
+            return True
+        except Exception as e:
+            logger.debug("CONVERSATION_SECURITY_LOGS write skipped: %s", e)
+            return False
+
+    def get_conversation_security_logs(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Retrieve conversation-level multi-turn security logs."""
+        limit = max(1, min(int(limit), 200))
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        SELECT CONV_EVENT_ID, TS, CONVERSATION_ID, SESSION_REF,
+                               REQUEST_ID, TURN_COUNT, MULTITURN_RISK, MEMORY_STATUS,
+                               UNSAFE_TURNS_BLOCKED, DECISION, FINDINGS
+                        FROM (
+                            SELECT CONV_EVENT_ID,
+                                   TO_CHAR(CREATED_AT, 'YYYY-MM-DD HH24:MI:SS') AS TS,
+                                   CONVERSATION_ID, SESSION_REF, REQUEST_ID,
+                                   TURN_COUNT, MULTITURN_RISK, MEMORY_STATUS,
+                                   UNSAFE_TURNS_BLOCKED, DECISION,
+                                   DBMS_LOB.SUBSTR(FINDINGS, 1500, 1) AS FINDINGS
+                            FROM CONVERSATION_SECURITY_LOGS
+                            ORDER BY CREATED_AT DESC
+                        ) WHERE ROWNUM <= :lim
+                    """, {"lim": limit})
+                    rows = []
+                    for r in cursor.fetchall():
+                        try:
+                            fnds = json.loads(r[10]) if r[10] else []
+                        except Exception:
+                            fnds = [r[10]] if r[10] else []
+                        rows.append({
+                            "conv_event_id": str(r[0]),
+                            "timestamp": str(r[1] or ""),
+                            "conversation_id": str(r[2] or ""),
+                            "session_ref": str(r[3] or ""),
+                            "request_id": str(r[4] or ""),
+                            "turn_count": int(r[5] or 1),
+                            "multiturn_risk": float(r[6] or 0.0),
+                            "memory_status": str(r[7] or "NONE"),
+                            "unsafe_turns_blocked": int(r[8] or 0),
+                            "decision": str(r[9] or ""),
+                            "findings": fnds if isinstance(fnds, list) else [str(fnds)],
+                        })
+                    return rows
+        except Exception:
+            return []
 
     def get_security_request_by_id(
         self,
@@ -2843,17 +3246,31 @@ class OracleDatabaseManager:
         subject: str,
         status: str,
         error_message: Optional[str] = None,
+        attempt_count: int = 1,
+        failure_category: Optional[str] = None,
+        sent_at_set: Optional[bool] = None,
     ) -> bool:
+        """Upsert notification delivery attempt record in Oracle NOTIFICATION_LOGS."""
+        is_sent = (status == "SENT") if sent_at_set is None else bool(sent_at_set)
         try:
             with self.connection() as conn:
                 with conn.cursor() as cursor:
                     cursor.execute("""
-                        INSERT INTO NOTIFICATION_LOGS (
-                            NOTIFICATION_ID, SENT_AT, EVENT_TYPE, REQUEST_ID,
-                            RECIPIENT, SUBJECT, STATUS, ERROR_MESSAGE
+                        MERGE INTO NOTIFICATION_LOGS target
+                        USING (SELECT :nid AS NOTIFICATION_ID FROM DUAL) src
+                        ON (target.NOTIFICATION_ID = src.NOTIFICATION_ID)
+                        WHEN MATCHED THEN UPDATE SET
+                            STATUS = :status,
+                            ATTEMPT_COUNT = :att_cnt,
+                            FAILURE_CATEGORY = :fcat,
+                            ERROR_MESSAGE = :err,
+                            SENT_AT = CASE WHEN :is_sent = 1 THEN CURRENT_TIMESTAMP ELSE target.SENT_AT END
+                        WHEN NOT MATCHED THEN INSERT (
+                            NOTIFICATION_ID, CREATED_AT, SENT_AT, EVENT_TYPE, REQUEST_ID,
+                            RECIPIENT, SUBJECT, STATUS, ATTEMPT_COUNT, FAILURE_CATEGORY, ERROR_MESSAGE
                         ) VALUES (
-                            :nid, CURRENT_TIMESTAMP, :evt, :rid,
-                            :recp, :subj, :status, :err
+                            :nid, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, :evt, :rid,
+                            :recp, :subj, :status, :att_cnt, :fcat, :err
                         )
                     """, {
                         "nid": notification_id,
@@ -2862,13 +3279,58 @@ class OracleDatabaseManager:
                         "recp": (recipient or "")[:250],
                         "subj": (subject or "")[:300],
                         "status": (status or "FAILED")[:30],
+                        "att_cnt": int(attempt_count or 1),
+                        "fcat": (failure_category or "")[:50] or None,
                         "err": (error_message or "")[:500] or None,
+                        "is_sent": 1 if is_sent else 0,
                     })
                 conn.commit()
             return True
         except Exception as e:
             logger.warning("Failed to log notification in Oracle: %s", e)
             return False
+
+    def get_notification_logs(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Retrieve recent notification delivery & failure logs from Oracle."""
+        limit = max(1, min(int(limit), 200))
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        SELECT NOTIFICATION_ID, C_TS, S_TS, EVENT_TYPE, REQUEST_ID,
+                               RECIPIENT, SUBJECT, STATUS, ATTEMPT_COUNT,
+                               FAILURE_CATEGORY, ERROR_MESSAGE
+                        FROM (
+                            SELECT NOTIFICATION_ID,
+                                   TO_CHAR(NVL(CREATED_AT, SENT_AT), 'YYYY-MM-DD HH24:MI:SS') AS C_TS,
+                                   TO_CHAR(SENT_AT, 'YYYY-MM-DD HH24:MI:SS') AS S_TS,
+                                   EVENT_TYPE, REQUEST_ID, RECIPIENT, SUBJECT, STATUS,
+                                   NVL(ATTEMPT_COUNT, 1) AS ATTEMPT_COUNT,
+                                   FAILURE_CATEGORY, ERROR_MESSAGE
+                            FROM NOTIFICATION_LOGS
+                            ORDER BY NVL(CREATED_AT, SENT_AT) DESC
+                        ) WHERE ROWNUM <= :lim
+                    """, {"lim": limit})
+                    return [
+                        {
+                            "notification_id": str(r[0]),
+                            "timestamp": str(r[1] or ""),
+                            "created_at": str(r[1] or ""),
+                            "sent_at": str(r[2] or "") if str(r[7] or "") == "SENT" else "",
+                            "event_type": str(r[3] or ""),
+                            "request_id": str(r[4] or ""),
+                            "recipient": str(r[5] or ""),
+                            "subject": str(r[6] or ""),
+                            "status": str(r[7] or ""),
+                            "attempt_count": int(r[8] or 1),
+                            "failure_category": str(r[9] or ""),
+                            "error_message": str(r[10] or ""),
+                        }
+                        for r in cursor.fetchall()
+                    ]
+        except Exception as e:
+            logger.debug("Could not query NOTIFICATION_LOGS: %s", e)
+            return []
 
     def log_output_security_event(
         self,

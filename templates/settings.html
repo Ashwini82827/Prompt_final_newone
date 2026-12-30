@@ -137,12 +137,18 @@
                         <input class="form-check-input" type="checkbox" id="notificationsEnabledCheck" {% if safe_config.notifications_enabled %}checked{% endif %}>
                         <label class="form-check-label small" for="notificationsEnabledCheck">Enable Optional SMTP Alerts</label>
                     </div>
-                    <button class="btn btn-outline-info btn-sm py-0" type="button" data-bs-toggle="collapse" data-bs-target="#smtpConfigDrawer">
-                        <i class="bi bi-sliders me-1"></i> Configure SMTP
-                    </button>
+                    <div class="d-flex align-items-center gap-2">
+                        <span class="badge {% if safe_config.smtp_password_set %}bg-info-subtle text-info border border-info{% else %}bg-dark text-secondary border border-secondary{% endif %}">
+                            {% if safe_config.smtp_password_set %}App Password Set (.env){% else %}No Password Set{% endif %}
+                        </span>
+                        <button class="btn btn-outline-info btn-sm py-0" type="button" data-bs-toggle="collapse" data-bs-target="#smtpConfigDrawer">
+                            <i class="bi bi-sliders me-1"></i> Configure SMTP
+                        </button>
+                    </div>
                 </div>
                 <div class="form-text small text-secondary mt-1">
-                    Not required for normal gateway operation. Leave disabled unless live SMTP delivery is configured.
+                    Admin Recipient: <span class="font-monospace text-light" id="adminRecipientDisplay">{{ safe_config.admin_email or 'Not configured' }}</span>
+                    &middot; Keep credentials only in <code>.env</code> (never exposed to browser).
                 </div>
 
                 <div class="collapse {% if safe_config.notifications_enabled %}show{% endif %} mt-3 pt-3 border-top border-secondary border-opacity-25" id="smtpConfigDrawer">
@@ -169,8 +175,23 @@
                     </div>
 
                     <div class="mb-2">
-                        <label class="form-label small text-secondary fw-semibold mb-1" for="alertRecipientsInput">Alert Recipients (comma-separated)</label>
-                        <input type="text" id="alertRecipientsInput" class="form-control form-control-sm" value="{{ safe_config.alert_recipients }}" placeholder="secops@example.com">
+                        <label class="form-label small text-secondary fw-semibold mb-1" for="alertRecipientsInput">Administrator Email / Alert Recipients (comma-separated)</label>
+                        <input type="text" id="alertRecipientsInput" class="form-control form-control-sm" value="{{ safe_config.alert_recipients }}" placeholder="admin@example.com">
+                    </div>
+
+                    <div class="row g-2 mb-2">
+                        <div class="col-md-4">
+                            <label class="form-label small text-secondary fw-semibold mb-1" for="notifyCritRiskInput">Critical Risk Min</label>
+                            <input type="number" id="notifyCritRiskInput" class="form-control form-control-sm" min="31" max="100" value="{{ safe_config.notify_critical_risk_min }}">
+                        </div>
+                        <div class="col-md-4">
+                            <label class="form-label small text-secondary fw-semibold mb-1" for="repSuspiciousThreshInput">Repeated Threshold</label>
+                            <input type="number" id="repSuspiciousThreshInput" class="form-control form-control-sm" min="2" max="100" value="{{ safe_config.repeated_suspicious_threshold }}">
+                        </div>
+                        <div class="col-md-4">
+                            <label class="form-label small text-secondary fw-semibold mb-1" for="alertCooldownSecInput">Cooldown (sec)</label>
+                            <input type="number" id="alertCooldownSecInput" class="form-control form-control-sm" min="10" max="86400" value="{{ safe_config.alert_cooldown_seconds }}">
+                        </div>
                     </div>
 
                     <div class="d-flex flex-wrap gap-3 mb-3 small">
@@ -199,8 +220,27 @@
                         <button class="btn btn-outline-primary btn-sm" onclick="sendTestAlert()">
                             <i class="bi bi-send me-1"></i> Send Test Email
                         </button>
+                        <button class="btn btn-outline-secondary btn-sm" onclick="loadNotificationHistory()">
+                            <i class="bi bi-arrow-clockwise me-1"></i> Refresh Delivery Status
+                        </button>
                     </div>
                     <div id="smtpTestResult" class="mt-3 p-2 rounded small d-none"></div>
+                    <div id="smtpLastFailureBanner" class="mt-2 p-2 rounded small bg-danger bg-opacity-10 border border-danger text-danger d-none"></div>
+                    <div class="table-responsive mt-2" style="max-height: 170px;">
+                        <table class="table table-cyber table-sm align-middle mb-0 small">
+                            <thead>
+                                <tr>
+                                    <th>Time</th>
+                                    <th>Event</th>
+                                    <th>Request ID</th>
+                                    <th>Status</th>
+                                </tr>
+                            </thead>
+                            <tbody id="smtpHistoryBody">
+                                <tr><td colspan="4" class="text-center text-secondary py-2">Admin login required to inspect notification logs.</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
                 </div>
             </div>
         </div>
@@ -308,6 +348,30 @@
                 </div>
             </div>
         </div>
+
+        <div class="cyber-card mb-4">
+            <div class="cyber-card-header d-flex justify-content-between align-items-center">
+                <span><i class="bi bi-journal-check text-info me-2"></i>Configuration Change History (Oracle Audit)</span>
+                <button class="btn btn-outline-info btn-sm py-0" onclick="loadConfigChangeHistory()">Refresh</button>
+            </div>
+            <div class="card-body p-2">
+                <div class="table-responsive" style="max-height: 220px;">
+                    <table class="table table-cyber table-sm align-middle mb-0 small">
+                        <thead>
+                            <tr>
+                                <th>When</th>
+                                <th>Admin</th>
+                                <th>Key</th>
+                                <th>Old &rarr; New</th>
+                            </tr>
+                        </thead>
+                        <tbody id="configAuditBody">
+                            <tr><td colspan="4" class="text-center text-secondary py-2">Loading configuration audit history...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
     </div>
 </div>
 {% endblock %}
@@ -340,6 +404,9 @@
             smtp_username: document.getElementById('smtpUsernameInput').value.trim(),
             smtp_from_email: document.getElementById('smtpFromEmailInput').value.trim(),
             alert_recipients: document.getElementById('alertRecipientsInput').value.trim(),
+            notify_critical_risk_min: parseInt(document.getElementById('notifyCritRiskInput').value || '71', 10),
+            repeated_suspicious_threshold: parseInt(document.getElementById('repSuspiciousThreshInput').value || '3', 10),
+            alert_cooldown_seconds: parseInt(document.getElementById('alertCooldownSecInput').value || '300', 10),
             notify_on_block: document.getElementById('notifyBlockCheck').checked,
             notify_on_flag: document.getElementById('notifyFlagCheck').checked,
             notify_on_approval: document.getElementById('notifyApprovalCheck').checked
@@ -458,6 +525,7 @@
             resBox.classList.remove('d-none');
             resBox.className = `mt-3 p-2 rounded small border ${data.sent ? 'bg-success bg-opacity-25 text-success border-success' : 'bg-danger bg-opacity-25 text-danger border-danger'}`;
             resBox.textContent = data.message || data.error || 'Done.';
+            loadNotificationHistory();
         } catch (e) {
             resBox.classList.remove('d-none');
             resBox.className = 'mt-3 p-2 rounded small bg-danger bg-opacity-25 text-danger border border-danger';
@@ -486,5 +554,71 @@
             showToast('Error: ' + e.message, 'error');
         }
     }
+
+    async function loadConfigChangeHistory() {
+        const tbody = document.getElementById('configAuditBody');
+        if (!tbody) return;
+        try {
+            const res = await gatewayFetch('/api/settings/history?limit=15');
+            const data = await res.json();
+            const rows = data.history || [];
+            if (!rows.length) {
+                tbody.innerHTML = '<tr><td colspan="4" class="text-center text-secondary py-2">No configuration modifications recorded yet.</td></tr>';
+                return;
+            }
+            tbody.innerHTML = rows.map(r => `
+                <tr>
+                    <td class="font-monospace text-secondary">${r.changed_at || ''}</td>
+                    <td class="text-info">${r.changed_by || 'admin'}</td>
+                    <td class="font-monospace">${r.config_key || ''}</td>
+                    <td class="font-monospace">${r.old_value ?? ''} &rarr; ${r.new_value ?? ''}</td>
+                </tr>
+            `).join('');
+        } catch (e) {
+            tbody.innerHTML = '<tr><td colspan="4" class="text-center text-danger py-2">Failed to load audit log.</td></tr>';
+        }
+    }
+
+    async function loadNotificationHistory() {
+        const tbody = document.getElementById('smtpHistoryBody');
+        const failEl = document.getElementById('smtpLastFailureBanner');
+        if (!tbody) return;
+        try {
+            const res = await gatewayFetch('/api/notifications/history?limit=10');
+            if (res.status === 401 || res.status === 403) {
+                tbody.innerHTML = '<tr><td colspan="4" class="text-center text-secondary py-2">Admin login required to inspect notification logs.</td></tr>';
+                return;
+            }
+            const data = await res.json();
+            if (failEl) {
+                if (data.last_failure_reason) {
+                    failEl.classList.remove('d-none');
+                    failEl.textContent = `Last Notification Failure (${data.last_failure_category || 'ERROR'}): ${data.last_failure_reason}`;
+                } else {
+                    failEl.classList.add('d-none');
+                }
+            }
+            const rows = data.history || [];
+            if (!rows.length) {
+                tbody.innerHTML = '<tr><td colspan="4" class="text-center text-secondary py-2">No SMTP notification events recorded yet.</td></tr>';
+                return;
+            }
+            tbody.innerHTML = rows.map(r => `
+                <tr>
+                    <td class="font-monospace text-secondary">${r.timestamp || ''}</td>
+                    <td>${r.event_type || ''}</td>
+                    <td class="font-monospace text-info">${r.request_id || '-'}</td>
+                    <td><span class="badge ${r.status === 'SENT' ? 'bg-success' : (r.status === 'QUEUED' ? 'bg-info text-dark' : (r.status === 'SKIPPED_DUPLICATE' ? 'bg-secondary' : 'bg-danger'))}">${r.status || ''}</span></td>
+                </tr>
+            `).join('');
+        } catch (e) {
+            tbody.innerHTML = '<tr><td colspan="4" class="text-center text-danger py-2">Failed to inspect notification logs.</td></tr>';
+        }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        loadConfigChangeHistory();
+        loadNotificationHistory();
+    });
 </script>
 {% endblock %}

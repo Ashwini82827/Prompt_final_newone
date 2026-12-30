@@ -77,12 +77,23 @@ class FileAnalyzer:
         elif extension in {".docx", ".xlsx", ".pptx"}:
             if not header.startswith((b"PK\x03\x04", b"PK\x05\x06")):
                 return False, f"File signature does not match declared {extension} Office container."
-            # Check for embedded VBA macro binaries
+            # Check for embedded VBA macro binaries and ZIP decompression bombs
             try:
+                max_uncompressed = 25 * 1024 * 1024  # 25 MB safety ceiling
+                total_uncompressed = 0
                 with zipfile.ZipFile(file_storage.stream, "r") as zf:
-                    names = [n.lower() for n in zf.namelist()]
-                    if any("vbaproject.bin" in n for n in names):
-                        return False, "Macro-enabled Office files (vbaProject.bin) are not permitted."
+                    for info in zf.infolist():
+                        lower_name = info.filename.lower()
+                        if "vbaproject.bin" in lower_name:
+                            return False, "Macro-enabled Office files (vbaProject.bin) are not permitted."
+                        if ".." in info.filename or info.filename.startswith(("/", "\\")):
+                            return False, "Unsafe archive entry path detected inside Office document."
+                        total_uncompressed += max(0, int(getattr(info, "file_size", 0) or 0))
+                        comp = max(1, int(getattr(info, "compress_size", 0) or 0))
+                        if info.file_size > 1024 * 1024 and (info.file_size / comp) > 100:
+                            return False, "Suspicious compression ratio detected in uploaded Office archive."
+                        if total_uncompressed > max_uncompressed:
+                            return False, "Decompressed Office document content exceeds safe size limit."
             except zipfile.BadZipFile:
                 return False, f"Corrupted or invalid {extension} archive."
             finally:
@@ -289,7 +300,22 @@ class FileAnalyzer:
 
         for page in reader.pages:
             content = page.extract_text() or ""
-            pages.append(content)
+            if content:
+                pages.append(content)
+            # Passively extract hidden PDF annotations/links so indirect injections in annotations are inspected
+            try:
+                annots = page.get("/Annots") or []
+                for ref in annots:
+                    obj = ref.get_object()
+                    if isinstance(obj, dict):
+                        note = obj.get("/Contents")
+                        if note:
+                            pages.append(f"[PDF_ANNOTATION] {str(note)}")
+                        action = obj.get("/A")
+                        if isinstance(action, dict) and action.get("/URI"):
+                            pages.append(f"[PDF_URI] {str(action.get('/URI'))}")
+            except Exception:
+                pass
 
             if sum(len(p) for p in pages) > self.max_text_chars:
                 break

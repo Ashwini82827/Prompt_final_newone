@@ -114,6 +114,7 @@ class InMemoryAuditOracle:
         risk_score=0.0,
         policy_decision="ALLOW",
         llm_model=None,
+        **kwargs,
     ):
         self.chat_messages.append(
             {
@@ -298,8 +299,26 @@ class InMemoryAuditOracle:
     def log_notification(self, *args, **kwargs):
         return True
 
+    def get_notification_logs(self, limit=50):
+        return []
+
     def log_output_security_event(self, *args, **kwargs):
         return True
+
+    def log_config_change(self, *args, **kwargs):
+        return True
+
+    def get_config_change_history(self, limit=50):
+        return []
+
+    def log_conversation_security_event(self, *args, **kwargs):
+        return True
+
+    def get_conversation_security_logs(self, limit=50):
+        return []
+
+    def get_conversation_owner(self, conversation_id):
+        return None
 
 
 @pytest.fixture

@@ -112,16 +112,24 @@ async function refreshDashboardStats() {
         }
         const encEl = document.getElementById('dashEncodedAttacks');
         const indEl = document.getElementById('dashIndirectInjections');
+        const mtEl = document.getElementById('dashMultiTurnThreats');
+        const memEl = document.getElementById('dashMemoryQuarantined');
         const sensEl = document.getElementById('dashSensitiveCount');
         const redEl = document.getElementById('dashRedactionCount');
         const outEl = document.getElementById('dashOutputViolations');
         const outBkEl = document.getElementById('dashOutputBreakdown');
+        const cfgEl = document.getElementById('dashConfigChanges');
+        const sessEl = document.getElementById('dashSessionIsolation');
         const testEl = document.getElementById('dashSecurityTestSummary');
         if (encEl) encEl.textContent = Number(stats.encoded_attacks_count || 0);
         if (indEl) indEl.textContent = Number(stats.indirect_injections_count || 0);
+        if (mtEl) mtEl.textContent = Number(stats.multiturn_threats_count || 0);
+        if (memEl) memEl.textContent = Number(stats.memory_quarantined_count || 0);
         if (sensEl) sensEl.textContent = Number(stats.sensitive_info_detected_count ?? stats.output_violations_count ?? 0);
         if (redEl) redEl.textContent = Number(stats.redaction_count || 0);
         if (outEl) outEl.textContent = Number(stats.output_violations_count || 0);
+        if (cfgEl) cfgEl.textContent = Number(stats.config_changes_count || 0);
+        if (sessEl) sessEl.textContent = stats.session_isolation_active === false ? 'INACTIVE' : 'ACTIVE';
         if (outBkEl) {
             const osc = stats.output_scan_counts || {};
             outBkEl.textContent = `SAFE:${osc.SAFE_OUTPUT || 0} | SAN:${osc.SANITIZED_OUTPUT || 0} | FLAG:${osc.FLAG_OUTPUT || 0} | BLK:${osc.BLOCK_OUTPUT || 0}`;

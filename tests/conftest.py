@@ -18,6 +18,8 @@ class InMemoryAuditOracle:
         self.quarantine_vault = {}
         self.rate_buckets = {}
         self.output_security_logs = []
+        self.config_audit_logs = []
+        self.conversation_security_logs = []
         self.prompt_test_results = []
         self.reevaluation_jobs = []
         self.historical_reevaluations = {}
@@ -69,6 +71,15 @@ class InMemoryAuditOracle:
         output_scan_status="NOT_SCANNED",
         output_decision="NOT_APPLICABLE",
         redaction_status="NONE",
+        session_ref=None,
+        conversation_id=None,
+        content_source="USER_PROMPT",
+        trust_level="UNTRUSTED_USER",
+        config_version=None,
+        multiturn_risk=0.0,
+        memory_status="NONE",
+        explainability=None,
+        **kwargs,
     ):
         prompt_hash = hashlib.sha256((raw_prompt or "").encode("utf-8")).hexdigest()
         snippet = (
@@ -101,6 +112,14 @@ class InMemoryAuditOracle:
                 "output_scan_status": output_scan_status or "NOT_SCANNED",
                 "output_decision": output_decision or "NOT_APPLICABLE",
                 "redaction_status": redaction_status or "NONE",
+                "session_ref": session_ref or "",
+                "conversation_id": conversation_id or "",
+                "content_source": content_source or "USER_PROMPT",
+                "trust_level": trust_level or "UNTRUSTED_USER",
+                "config_version": config_version or "",
+                "multiturn_risk": float(multiturn_risk or 0.0),
+                "memory_status": memory_status or "NONE",
+                "decision_explainability": explainability,
                 "triggered_rules": list(triggered_rules or []),
                 "analysis_explanation": explanation or "",
             },
@@ -115,6 +134,9 @@ class InMemoryAuditOracle:
         risk_score=0.0,
         policy_decision="ALLOW",
         llm_model=None,
+        session_ref=None,
+        owner_user=None,
+        memory_verified=True,
     ):
         self.chat_messages.append(
             {
@@ -124,17 +146,83 @@ class InMemoryAuditOracle:
                 "risk_score": risk_score,
                 "policy_decision": policy_decision,
                 "llm_model": llm_model,
+                "session_ref": session_ref,
+                "owner_user": owner_user,
+                "memory_verified": bool(memory_verified),
             }
         )
         return True
 
+    def get_conversation_owner(self, conversation_id):
+        for m in self.chat_messages:
+            if m.get("conversation_id") == conversation_id and (m.get("session_ref") or m.get("owner_user")):
+                return {"session_ref": m.get("session_ref"), "owner_user": m.get("owner_user")}
+        for r in self.requests:
+            if r.get("conversation_id") == conversation_id and r.get("session_ref"):
+                return {"session_ref": r.get("session_ref"), "owner_user": None}
+        return None
+
     def get_chat_history(self, conversation_id, limit=50):
         msgs = [
-            {"role": m["role"], "content": m["content"]}
+            {
+                "role": m["role"],
+                "content": m["content"],
+                "risk_score": float(m.get("risk_score") or 0.0),
+                "policy_decision": m.get("policy_decision") or "ALLOW",
+                "memory_verified": bool(m.get("memory_verified", True)),
+            }
             for m in self.chat_messages
             if m["conversation_id"] == conversation_id
         ]
         return msgs[-limit:]
+
+    def log_config_change(self, changed_by, target_type, config_key, old_value, new_value, reason=""):
+        secret_tokens = ("KEY", "PASSWORD", "SECRET", "TOKEN")
+        is_secret = any(st in str(config_key or "").upper() for st in secret_tokens)
+        self.config_audit_logs.insert(0, {
+            "audit_id": f"cfg_{len(self.config_audit_logs) + 1}",
+            "changed_at": "2026-12-30 16:00:00",
+            "changed_by": changed_by or "admin",
+            "target_type": target_type or "SETTINGS",
+            "config_key": config_key,
+            "old_value": "[MASKED]" if is_secret else str(old_value if old_value is not None else ""),
+            "new_value": "[MASKED]" if is_secret else str(new_value if new_value is not None else ""),
+            "reason": reason or "",
+        })
+        return True
+
+    def get_config_change_history(self, limit=50):
+        return self.config_audit_logs[:limit]
+
+    def log_conversation_security_event(
+        self,
+        conversation_id,
+        session_ref,
+        request_id,
+        turn_count,
+        multiturn_risk,
+        memory_status,
+        unsafe_turns_blocked,
+        decision,
+        findings,
+    ):
+        self.conversation_security_logs.insert(0, {
+            "conv_event_id": f"convsec_{len(self.conversation_security_logs) + 1}",
+            "timestamp": "2026-12-30 16:00:00",
+            "conversation_id": conversation_id,
+            "session_ref": session_ref or "",
+            "request_id": request_id,
+            "turn_count": int(turn_count or 1),
+            "multiturn_risk": float(multiturn_risk or 0.0),
+            "memory_status": memory_status or "NONE",
+            "unsafe_turns_blocked": int(unsafe_turns_blocked or 0),
+            "decision": decision,
+            "findings": list(findings or []),
+        })
+        return True
+
+    def get_conversation_security_logs(self, limit=50):
+        return self.conversation_security_logs[:limit]
 
     def get_security_logs(
         self,
@@ -248,11 +336,20 @@ class InMemoryAuditOracle:
         risk_dist = {"LOW": 0, "MEDIUM": 0, "HIGH": 0, "CRITICAL": 0}
         encoded_cnt = 0
         indirect_cnt = 0
+        multiturn_cnt = 0
+        mem_q_cnt = 0
+        trust_break = {}
         output_scan_counts = {"SAFE_OUTPUT": 0, "SANITIZED_OUTPUT": 0, "FLAG_OUTPUT": 0, "BLOCK_OUTPUT": 0}
         redaction_cnt = 0
         for r in self.requests:
             if r["risk_level"] in risk_dist:
                 risk_dist[r["risk_level"]] += 1
+            tl = str(r.get("trust_level") or "UNTRUSTED_USER")
+            trust_break[tl] = trust_break.get(tl, 0) + 1
+            if float(r.get("multiturn_risk") or 0.0) > 30.0:
+                multiturn_cnt += 1
+            if str(r.get("memory_status") or "NONE") in ("MEMORY_SANITIZED", "MEMORY_BLOCKED"):
+                mem_q_cnt += 1
             rules_txt = " ".join(str(x).lower() for x in (r.get("triggered_rules") or []))
             if "obfuscation:" in rules_txt or "encoded_payloads" in rules_txt or "multi_layer" in rules_txt:
                 encoded_cnt += 1
@@ -287,6 +384,11 @@ class InMemoryAuditOracle:
             "encoded_attacks_count": encoded_cnt,
             "indirect_injections_count": indirect_cnt,
             "output_violations_count": len(self.output_security_logs),
+            "multiturn_threats_count": multiturn_cnt,
+            "memory_quarantined_count": mem_q_cnt,
+            "config_changes_count": len(self.config_audit_logs),
+            "session_isolation_active": True,
+            "context_trust_breakdown": trust_break,
             "sensitive_info_detected_count": sens_cnt,
             "redaction_count": redaction_cnt,
             "pending_approvals_count": flags,
@@ -517,17 +619,47 @@ class InMemoryAuditOracle:
         self.chat_messages.clear()
         return True
 
-    def log_notification(self, notification_id, event_type, request_id, recipient, subject, status, error_message=None):
+    def log_notification(
+        self,
+        notification_id,
+        event_type,
+        request_id,
+        recipient,
+        subject,
+        status,
+        error_message=None,
+        attempt_count=1,
+        failure_category=None,
+        sent_at_set=None,
+    ):
+        for idx, existing in enumerate(self.notifications):
+            if existing.get("notification_id") == notification_id:
+                self.notifications[idx].update({
+                    "status": status,
+                    "attempt_count": int(attempt_count or 1),
+                    "failure_category": failure_category or "",
+                    "error_message": error_message,
+                    "sent_at": "2026-12-30 16:50:00" if status == "SENT" else "",
+                })
+                return True
         self.notifications.insert(0, {
             "notification_id": notification_id,
+            "timestamp": "2026-12-30 16:50:00",
+            "created_at": "2026-12-30 16:50:00",
+            "sent_at": "2026-12-30 16:50:00" if status == "SENT" else "",
             "event_type": event_type,
             "request_id": request_id,
             "recipient": recipient,
             "subject": subject,
             "status": status,
+            "attempt_count": int(attempt_count or 1),
+            "failure_category": failure_category or "",
             "error_message": error_message,
         })
         return True
+
+    def get_notification_logs(self, limit=50):
+        return self.notifications[:limit]
 
     def log_output_security_event(self, output_event_id, request_id, source_app, policy_configured, action_taken, risk_score, categories, findings, explanation, outcome=None, redaction_applied=False):
         derived_outcome = outcome or (

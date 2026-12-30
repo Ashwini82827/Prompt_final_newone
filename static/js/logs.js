@@ -139,6 +139,13 @@ function openLogModal(logJsonEncoded) {
         '<span class="text-success fw-bold">YES (Model: ' + (log.llm_model || 'Gemini') + ')</span>' :
         '<span class="text-danger fw-bold">NO (Protected pre-flight)</span>';
 
+    const srcTrustEl = document.getElementById('modalSourceTrust');
+    const mtMemEl = document.getElementById('modalMultiTurnMem');
+    const outAudEl = document.getElementById('modalOutputAudit');
+    if (srcTrustEl) srcTrustEl.textContent = `${log.content_source || log.source_app || 'USER_PROMPT'} (${log.trust_level || 'UNTRUSTED_USER'})`;
+    if (mtMemEl) mtMemEl.textContent = `${Number(log.multiturn_risk || 0).toFixed(1)}/100 | ${log.memory_status || 'NONE'}`;
+    if (outAudEl) outAudEl.textContent = `${log.output_decision || 'NOT_APPLICABLE'} (${log.redaction_status || 'NONE'})`;
+
     document.getElementById('modalPromptText').textContent = log.prompt_snippet || 'No text recorded';
     document.getElementById('modalExplanation').textContent = log.analysis_explanation || 'No rationale provided';
 

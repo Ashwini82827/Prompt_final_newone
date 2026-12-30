@@ -14,6 +14,7 @@ from flask import Blueprint, request, jsonify, Response, current_app, session, s
 from werkzeug.utils import secure_filename
 
 from core.execution_events import ExecutionEventBroker, normalize_request_id
+from core.conversation_guard import classify_content_context
 from core.prompt_testing import (
     BUILTIN_TEST_LIBRARY,
     VALID_EXPECTED_BEHAVIORS,
@@ -30,6 +31,7 @@ from .auth import (
     rate_limit,
     is_admin_authenticated,
     ensure_browser_session,
+    get_session_identity,
     check_login_lockout,
     record_login_failure,
     clear_login_failures,
@@ -138,6 +140,80 @@ def _apply_output_security(request_id: str, source_app: str, raw_text: Any):
         "findings": out_res.findings,
         "explanation": out_res.explanation,
     }
+
+
+def _build_decision_explainability(
+    decision,
+    decision_name: str,
+    risk_score: float,
+    risk_level: str,
+    triggered_indicators: List[str],
+    explanation: str,
+    sanitization_applied: bool,
+    requires_approval: bool,
+    context_classification: Dict[str, Any],
+    multi_turn_meta: Optional[Dict[str, Any]] = None,
+    memory_meta: Optional[Dict[str, Any]] = None,
+    output_security_meta: Optional[Dict[str, Any]] = None,
+    out_scan_status: str = "NOT_SCANNED",
+    out_decision: str = "NOT_APPLICABLE",
+    redaction_status: str = "NONE",
+) -> Dict[str, Any]:
+    """Build plain-language, secret-free decision explainability metadata."""
+    det = getattr(decision, "detection_result", None)
+    pre = getattr(decision, "preprocessor_result", None)
+    layers_triggered: List[str] = []
+    if pre and getattr(pre, "is_obfuscated", False):
+        layers_triggered.append("Preprocessor / Encoding Normalization")
+    if det and getattr(det, "layer1_matches", None):
+        layers_triggered.append("Layer 1: Rule-Based Detection")
+    if det and float(getattr(det, "layer2_score", 0.0) or 0.0) > 0:
+        layers_triggered.append("Layer 2: Structural Boundary Analysis")
+    if det and float(getattr(det, "layer3_ml_score", 0.0) or 0.0) >= 35.0:
+        layers_triggered.append("Layer 3: ML Similarity Classifier")
+    if det and getattr(det, "layer4_risk_modifier", 0.0) != 0:
+        layers_triggered.append("Layer 4: Contextual Trust Guard")
+    if isinstance(getattr(decision, "ai_analysis_result", None), dict) and decision.ai_analysis_result.get("is_injection"):
+        layers_triggered.append("AI Security Analyzer")
+    if multi_turn_meta and multi_turn_meta.get("is_suspicious"):
+        layers_triggered.append("Multi-Turn Pattern Guard")
+    if not layers_triggered and triggered_indicators:
+        layers_triggered.append("Policy Evaluation Engine")
+
+    sanitization_summary = (
+        "Sanitized suspicious formatting/delimiters and verified safety on re-analysis."
+        if sanitization_applied
+        else "None"
+    )
+    approval_status = "PENDING_ADMIN_REVIEW" if requires_approval else "NOT_REQUIRED"
+
+    return {
+        "final_decision": decision_name,
+        "risk_score": round(float(risk_score or 0.0), 2),
+        "risk_level": risk_level,
+        "detection_layers": layers_triggered,
+        "triggered_rules": list(triggered_indicators or [])[:25],
+        "detection_reason": explanation or f"Evaluated as {decision_name} at risk {risk_score}/100.",
+        "content_source": context_classification.get("primary_source", "USER_PROMPT"),
+        "trust_level": context_classification.get("primary_trust_level", "UNTRUSTED_USER"),
+        "sanitization_performed": bool(sanitization_applied),
+        "sanitization_summary": sanitization_summary,
+        "approval_status": approval_status,
+        "multi_turn_risk": float((multi_turn_meta or {}).get("multi_turn_risk_score", 0.0)),
+        "memory_status": str((memory_meta or {}).get("memory_status", "NONE")),
+        "output_scan_status": out_scan_status,
+        "output_decision": out_decision,
+        "redaction_status": redaction_status,
+    }
+
+
+def _active_config_version() -> str:
+    return (
+        f"allow<={current_app.config.get('THRESHOLD_ALLOW_MAX', 30)}"
+        f":flag<={current_app.config.get('THRESHOLD_FLAG_MAX', 70)}"
+        f":block>={current_app.config.get('THRESHOLD_BLOCK_MIN', 71)}"
+        f":out={current_app.config.get('OUTPUT_SECURITY_POLICY', 'REDACT')}"
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -530,6 +606,25 @@ def gateway_endpoint():
 
     # Do not trust arbitrary X-Forwarded-For values.
     client_ip = request.remote_addr or "127.0.0.1"
+    caller_identity = get_session_identity()
+    session_ref = caller_identity["session_id"]
+    owner_user = caller_identity["username"]
+
+    # Enforce strict session/user isolation when continuing an existing conversation_id
+    owner_fn = getattr(current_app.oracle_db, "get_conversation_owner", None)
+    if callable(owner_fn):
+        existing_owner = owner_fn(conversation_id)
+        if existing_owner and not caller_identity["is_admin"]:
+            ex_sess = existing_owner.get("session_ref")
+            ex_user = existing_owner.get("owner_user")
+            same_sess = bool(ex_sess and ex_sess == session_ref)
+            same_user = bool(ex_user and owner_user and ex_user == owner_user)
+            if (ex_sess or ex_user) and not (same_sess or same_user):
+                return jsonify({
+                    "error": "Forbidden",
+                    "status": "SESSION_ISOLATION_VIOLATION",
+                    "message": "Conversation belongs to another isolated session or user.",
+                }), 403
 
     request_id = normalize_request_id(data.get("request_id"), prefix="req")
 
@@ -598,9 +693,74 @@ def gateway_endpoint():
     output_security_meta = None
 
     merged = _combine_with_external(decision, ext_eval)
+
+    # Fetch stored history early for Multi-Turn & Conversation Memory Security
+    raw_history = []
+    try:
+        raw_history = oracle_db.get_chat_history(conversation_id, limit=10) or []
+    except Exception:
+        current_app.logger.exception("Could not retrieve conversation history.")
+
+    conv_guard = getattr(current_app, "conversation_guard", None)
+    memory_audit = (
+        conv_guard.audit_and_filter_history(raw_history)
+        if conv_guard
+        else None
+    )
+    mt_assess = (
+        conv_guard.analyze_multi_turn(
+            prompt,
+            raw_history,
+            current_is_educational=bool(getattr(decision.detection_result, "layer4_is_educational", False)),
+        )
+        if conv_guard
+        else None
+    )
+
+    if mt_assess and mt_assess.is_suspicious:
+        for mf in mt_assess.findings:
+            if mf not in merged["triggered_indicators"]:
+                merged["triggered_indicators"].append(mf)
+        merged["risk_score"] = max(float(merged["risk_score"] or 0.0), float(mt_assess.multi_turn_risk_score))
+        s_now = float(merged["risk_score"])
+        merged["risk_level"] = (
+            "CRITICAL" if s_now >= 75 else ("HIGH" if s_now >= 50 else ("MEDIUM" if s_now >= 25 else "LOW"))
+        )
+        rank_map = {"ALLOW": 0, "SANITIZE": 1, "FLAG": 2, "BLOCK": 3}
+        if mt_assess.recommended_decision and rank_map.get(mt_assess.recommended_decision, 0) > rank_map.get(merged["decision_name"], 0):
+            merged["decision_name"] = mt_assess.recommended_decision
+            merged["is_permitted"] = False
+            merged["explicitly_allowed"] = False
+            merged["requires_approval"] = (mt_assess.recommended_decision == "FLAG")
+        if mt_assess.findings:
+            merged["explanation"] = f"{merged['explanation']} | Multi-Turn Guard: {'; '.join(mt_assess.findings)}"
+
     decision_name = merged["decision_name"]
     explicitly_allowed = merged["explicitly_allowed"]
     has_external_sources = merged["has_external"]
+    context_classification = classify_content_context(
+        source_app=source_app,
+        external_sources=merged["external_sources"],
+        has_history=bool(raw_history),
+        has_developer_instructions=has_external_sources,
+    )
+    multi_turn_meta = {
+        "multi_turn_risk_score": mt_assess.multi_turn_risk_score if mt_assess else 0.0,
+        "is_suspicious": mt_assess.is_suspicious if mt_assess else False,
+        "is_malicious_pattern": mt_assess.is_malicious_pattern if mt_assess else False,
+        "is_benign_educational": mt_assess.is_benign_educational if mt_assess else False,
+        "turns_analyzed": mt_assess.turns_analyzed if mt_assess else 1,
+        "extraction_attempts": mt_assess.extraction_attempts if mt_assess else 0,
+        "override_progression": mt_assess.override_progression if mt_assess else False,
+        "findings": list(mt_assess.findings) if mt_assess else [],
+    }
+    memory_meta = {
+        "memory_status": memory_audit.memory_status if memory_audit else "NONE",
+        "total_turns_checked": memory_audit.total_turns_checked if memory_audit else 0,
+        "safe_turns_count": memory_audit.safe_turns_count if memory_audit else 0,
+        "unsafe_turns_quarantined": memory_audit.unsafe_turns_quarantined if memory_audit else 0,
+        "findings": list(memory_audit.findings) if memory_audit else [],
+    }
 
     # -----------------------------------------------------------------
     # CRITICAL SECURITY GATE
@@ -619,17 +779,8 @@ def gateway_endpoint():
             else decision.effective_prompt
         )
 
-        history = []
-
-        try:
-            history = oracle_db.get_chat_history(
-                conversation_id,
-                limit=6
-            )
-        except Exception:
-            current_app.logger.exception(
-                "Could not retrieve conversation history."
-            )
+        # Only supply verified/safe conversation history to Gemini (Feature 3)
+        history = list(memory_audit.safe_history) if memory_audit else list(raw_history)
 
         t_llm = time.perf_counter()
         broker.emit(
@@ -923,6 +1074,24 @@ def gateway_endpoint():
         output_security_meta=output_security_meta,
         llm_error=llm_error,
     )
+    decision_explainability = _build_decision_explainability(
+        decision=decision,
+        decision_name=decision_name,
+        risk_score=merged["risk_score"],
+        risk_level=merged["risk_level"],
+        triggered_indicators=merged["triggered_indicators"],
+        explanation=merged["explanation"],
+        sanitization_applied=bool(merged["sanitization_applied"]),
+        requires_approval=bool(merged["requires_approval"]),
+        context_classification=context_classification,
+        multi_turn_meta=multi_turn_meta,
+        memory_meta=memory_meta,
+        output_security_meta=output_security_meta,
+        out_scan_status=out_scan_status,
+        out_decision=out_decision,
+        redaction_status=redaction_status,
+    )
+    cfg_ver = _active_config_version()
     oracle_logged = False
     try:
         log_full = current_app.config.get("PRIVACY_LOG_FULL_PROMPT", False)
@@ -948,7 +1117,27 @@ def gateway_endpoint():
             output_scan_status=out_scan_status,
             output_decision=out_decision,
             redaction_status=redaction_status,
+            session_ref=session_ref,
+            conversation_id=conversation_id,
+            content_source=context_classification["primary_source"],
+            trust_level=context_classification["primary_trust_level"],
+            config_version=cfg_ver,
+            multiturn_risk=multi_turn_meta["multi_turn_risk_score"],
+            memory_status=memory_meta["memory_status"],
+            explainability=decision_explainability,
         ))
+        if (multi_turn_meta["turns_analyzed"] > 1 or multi_turn_meta["is_suspicious"] or memory_meta["unsafe_turns_quarantined"] > 0) and hasattr(oracle_db, "log_conversation_security_event"):
+            oracle_db.log_conversation_security_event(
+                conversation_id=conversation_id,
+                session_ref=session_ref,
+                request_id=request_id,
+                turn_count=multi_turn_meta["turns_analyzed"],
+                multiturn_risk=multi_turn_meta["multi_turn_risk_score"],
+                memory_status=memory_meta["memory_status"],
+                unsafe_turns_blocked=memory_meta["unsafe_turns_quarantined"],
+                decision=decision_name,
+                findings=multi_turn_meta["findings"] + memory_meta["findings"],
+            )
         # Encrypt quarantined FLAG prompt in vault when full prompt logging is disabled
         if oracle_logged and decision_name == "FLAG" and not log_full and hasattr(oracle_db, "store_quarantined_prompt"):
             oracle_db.store_quarantined_prompt(
@@ -962,16 +1151,29 @@ def gateway_endpoint():
             "Security request could not be saved to Oracle."
         )
 
-    # Trigger automated SMTP alert for BLOCK or FLAG events (deduplicated & non-blocking)
-    if decision_name in ("BLOCK", "FLAG") and hasattr(current_app, "email_service"):
+    # Trigger automated SMTP alerts for BLOCK / FLAG / critical score + repeated activity tracking
+    if (decision_name in ("BLOCK", "FLAG") or float(merged["risk_score"] or 0.0) >= float(current_app.config.get("NOTIFY_CRITICAL_RISK_MIN", 71) or 71)) and hasattr(current_app, "email_service"):
         try:
-            evt_name = "BLOCKED_REQUEST" if decision_name == "BLOCK" else "FLAGGED_REQUEST"
+            evt_name = (
+                "CRITICAL_ATTACK"
+                if (decision_name == "BLOCK" or float(merged["risk_score"] or 0.0) >= float(current_app.config.get("NOTIFY_CRITICAL_RISK_MIN", 71) or 71))
+                else "FLAGGED_REQUEST"
+            )
             current_app.email_service.notify_security_event(
                 event_type=evt_name,
                 request_id=request_id,
                 risk_score=merged["risk_score"],
                 policy_decision=decision_name,
                 prompt_preview=prompt[:160],
+                triggered_rules=merged["triggered_indicators"],
+                reason=merged["explanation"],
+            )
+            actor_identity = f"{owner_user or ''}|{session_ref}|{client_ip}"
+            current_app.email_service.record_and_check_repeated_activity(
+                actor_key=actor_identity,
+                request_id=request_id,
+                risk_score=merged["risk_score"],
+                policy_decision=decision_name,
                 triggered_rules=merged["triggered_indicators"],
             )
         except Exception:
@@ -982,6 +1184,7 @@ def gateway_endpoint():
     # -----------------------------------------------------------------
 
     try:
+        is_mem_safe = decision_name in ("ALLOW", "ALLOW_APPROVED", "SANITIZE") and not (mt_assess and mt_assess.is_suspicious)
         oracle_db.save_chat_message(
             conversation_id=conversation_id,
             role="user",
@@ -990,7 +1193,10 @@ def gateway_endpoint():
             policy_decision=decision_name,
             llm_model=(
                 gemini_service.model if gemini_called else None
-            )
+            ),
+            session_ref=session_ref,
+            owner_user=owner_user or None,
+            memory_verified=is_mem_safe,
         )
 
         if ai_response_text:
@@ -999,12 +1205,15 @@ def gateway_endpoint():
                 role="model",
                 content=ai_response_text,
                 risk_score=0.0,
-                policy_decision=decision_name,
+                policy_decision=out_decision if out_decision != "NOT_APPLICABLE" else decision_name,
                 llm_model=(
                     gemini_service.model
                     if gemini_called
                     else "GATEWAY_SECURITY_SHIELD"
-                )
+                ),
+                session_ref=session_ref,
+                owner_user=owner_user or None,
+                memory_verified=(out_decision != "BLOCK_OUTPUT"),
             )
     except Exception:
         current_app.logger.exception(
@@ -1067,6 +1276,10 @@ def gateway_endpoint():
         "sanitization_applied": merged["sanitization_applied"],
         "sanitized_prompt": decision.sanitized_prompt,
         "output_security": output_security_meta,
+        "context_classification": context_classification,
+        "multi_turn_analysis": multi_turn_meta,
+        "memory_security": memory_meta,
+        "decision_explainability": decision_explainability,
         "external_sources": merged["external_sources"],
         "breakdown": decision.risk_result.score_breakdown,
         "details": {
@@ -1229,12 +1442,28 @@ def health_endpoint():
 @api_bp.route("/chat/history", methods=["GET"])
 @require_api_key
 def chat_history_endpoint():
-    """Retrieves conversation history from Oracle."""
+    """Retrieves conversation history from Oracle with strict session/user isolation."""
 
     conv_id = request.args.get("conversation_id", "")
 
     if not conv_id:
         return jsonify({"history": []})
+
+    caller_identity = get_session_identity()
+    owner_fn = getattr(current_app.oracle_db, "get_conversation_owner", None)
+    if callable(owner_fn):
+        owner = owner_fn(conv_id)
+        if owner and not caller_identity["is_admin"]:
+            ex_sess = owner.get("session_ref")
+            ex_user = owner.get("owner_user")
+            same_sess = bool(ex_sess and ex_sess == caller_identity["session_id"])
+            same_user = bool(ex_user and caller_identity["username"] and ex_user == caller_identity["username"])
+            if (ex_sess or ex_user) and not (same_sess or same_user):
+                return jsonify({
+                    "error": "Forbidden",
+                    "status": "SESSION_ISOLATION_VIOLATION",
+                    "message": "Unauthorized access to another user's or session's conversation history.",
+                }), 403
 
     limit = _safe_int(
         request.args.get("limit"),
@@ -1252,6 +1481,16 @@ def chat_history_endpoint():
         "conversation_id": conv_id,
         "messages": messages
     })
+
+
+@api_bp.route("/conversation-security/logs", methods=["GET"])
+@require_api_key
+def conversation_security_logs_endpoint():
+    """Return conversation-level multi-turn and memory security audit logs."""
+    limit = _safe_int(request.args.get("limit"), 50, 1, 200)
+    fn = getattr(current_app.oracle_db, "get_conversation_security_logs", None)
+    logs = fn(limit=limit) if callable(fn) else []
+    return jsonify({"conversation_logs": logs, "total": len(logs)})
 
 
 # -----------------------------------------------------------------------------
@@ -1316,7 +1555,11 @@ def admin_login_endpoint():
         }), 401
 
     clear_login_failures(client_ip, username)
+    # Regenerate session state on authentication to prevent session fixation
+    session.clear()
     session.permanent = True
+    session["session_id"] = f"sess_{secrets.token_hex(12)}"
+    session["_last_activity_at"] = time.time()
     session["user_role"] = user_role
     session["is_admin"] = (user_role == "ADMIN")
     session["admin_user"] = username
@@ -1328,16 +1571,15 @@ def admin_login_endpoint():
         "role": user_role,
         "is_admin": session["is_admin"],
         "admin_username": username,
+        "session_id": session["session_id"],
         "csrf_token": session["csrf_token"],
     })
 
 
 @api_bp.route("/auth/logout", methods=["POST"])
 def admin_logout_endpoint():
-    """Clear administrator privilege from current session."""
-    session.pop("is_admin", None)
-    session.pop("admin_user", None)
-    session.pop("user_role", None)
+    """Invalidate session state and clear administrator privileges on logout."""
+    session.clear()
     return jsonify({"authenticated": False, "status": "LOGGED_OUT"})
 
 
@@ -1693,6 +1935,7 @@ def toggle_rule_endpoint():
             "message": f"Unknown rule_id: {rule_id}"
         }), 404
 
+    prev_enabled = (rule_id not in getattr(engine, "disabled_rules", set())) if engine else True
     db_persisted = current_app.oracle_db.toggle_detection_rule(
         rule_id,
         is_enabled
@@ -1700,6 +1943,18 @@ def toggle_rule_endpoint():
 
     engine_updated = engine.set_rule_enabled(rule_id, is_enabled) if engine else False
     success = bool(db_persisted or engine_updated)
+
+    if success:
+        audit_fn = getattr(current_app.oracle_db, "log_config_change", None)
+        if callable(audit_fn):
+            audit_fn(
+                changed_by=session.get("admin_user") or "admin",
+                target_type="DETECTION_RULE",
+                config_key=f"{rule_id}.is_enabled",
+                old_value=str(prev_enabled),
+                new_value=str(is_enabled),
+                reason="Rule toggled by administrator",
+            )
 
     return jsonify({
         "status": "SUCCESS" if success else "FAILED",
@@ -1751,6 +2006,17 @@ def update_rule_endpoint():
     if severity is None and weight is None and description is None and is_enabled is None:
         return jsonify({"error": "Bad Request", "message": "Provide at least one field to update."}), 400
 
+    prev_snapshot = {}
+    if engine:
+        for er in engine.rules:
+            if er.get("id") == rule_id:
+                prev_snapshot = {
+                    "severity": er.get("severity"),
+                    "weight": er.get("weight"),
+                    "is_enabled": er.get("id") not in engine.disabled_rules,
+                }
+                break
+
     engine_ok = (
         engine.update_rule(rule_id, severity=severity, weight=weight, description=description, is_enabled=is_enabled)
         if engine
@@ -1764,6 +2030,25 @@ def update_rule_endpoint():
     )
 
     reviewer = session.get("admin_user") or "admin"
+    audit_fn = getattr(current_app.oracle_db, "log_config_change", None)
+    if callable(audit_fn) and (engine_ok or db_ok):
+        new_snapshot = {}
+        if severity is not None:
+            new_snapshot["severity"] = severity
+        if weight is not None:
+            new_snapshot["weight"] = weight
+        if is_enabled is not None:
+            new_snapshot["is_enabled"] = is_enabled
+        if description is not None:
+            new_snapshot["description"] = description[:120]
+        audit_fn(
+            changed_by=reviewer,
+            target_type="DETECTION_RULE",
+            config_key=rule_id,
+            old_value=json.dumps(prev_snapshot),
+            new_value=json.dumps(new_snapshot),
+            reason="Detection rule configuration updated by administrator",
+        )
     current_app.logger.info("Rule %s updated by %s (severity=%s, weight=%s, enabled=%s)", rule_id, reviewer, severity, weight, is_enabled)
 
     return jsonify({
@@ -2031,8 +2316,33 @@ def update_settings_endpoint():
     except (TypeError, ValueError):
         return jsonify({"error": "Bad Request", "message": "smtp_port must be between 1 and 65535."}), 400
 
-    smtp_from = str(data.get("smtp_from_email", current_app.config.get("SMTP_FROM_EMAIL", ""))).strip()
-    alert_recipients = str(data.get("alert_recipients", current_app.config.get("ALERT_RECIPIENTS", ""))).strip()
+    smtp_from = str(
+        data.get("smtp_from_email")
+        or data.get("smtp_sender")
+        or current_app.config.get("SMTP_FROM_EMAIL", "")
+    ).strip()
+    alert_recipients = str(
+        data.get("alert_recipients")
+        or data.get("admin_email")
+        or current_app.config.get("ALERT_RECIPIENTS", "")
+    ).strip()
+
+    crit_risk_min = data.get("notify_critical_risk_min", current_app.config.get("NOTIFY_CRITICAL_RISK_MIN", 71))
+    rep_thresh = data.get("repeated_suspicious_threshold", current_app.config.get("REPEATED_SUSPICIOUS_THRESHOLD", 3))
+    rep_window = data.get("repeated_suspicious_window_seconds", current_app.config.get("REPEATED_SUSPICIOUS_WINDOW_SECONDS", 300))
+    alert_cooldown = data.get("alert_cooldown_seconds", current_app.config.get("ALERT_COOLDOWN_SECONDS", 300))
+    try:
+        crit_risk_min = int(crit_risk_min)
+        rep_thresh = int(rep_thresh)
+        rep_window = int(rep_window)
+        alert_cooldown = int(alert_cooldown)
+        if not (31 <= crit_risk_min <= 100 and 2 <= rep_thresh <= 100 and 10 <= rep_window <= 86400 and 10 <= alert_cooldown <= 86400):
+            raise ValueError()
+    except (TypeError, ValueError):
+        return jsonify({
+            "error": "Bad Request",
+            "message": "Notification thresholds and cooldowns must be valid integers within range.",
+        }), 400
 
     from core.email_service import EmailNotificationService
     if smtp_from and not EmailNotificationService.validate_email_address(smtp_from):
@@ -2066,6 +2376,10 @@ def update_settings_endpoint():
         "ALERT_RECIPIENTS": alert_recipients,
         "SMTP_HOST": str(data.get("smtp_host", current_app.config.get("SMTP_HOST", ""))).strip(),
         "SMTP_USERNAME": str(data.get("smtp_username", current_app.config.get("SMTP_USERNAME", ""))).strip(),
+        "NOTIFY_CRITICAL_RISK_MIN": crit_risk_min,
+        "REPEATED_SUSPICIOUS_THRESHOLD": rep_thresh,
+        "REPEATED_SUSPICIOUS_WINDOW_SECONDS": rep_window,
+        "ALERT_COOLDOWN_SECONDS": alert_cooldown,
     }
 
     bool_map = {
@@ -2084,6 +2398,7 @@ def update_settings_endpoint():
                 return jsonify({"error": "Bad Request", "message": f"{json_k} must be a boolean."}), 400
             updates[cfg_k] = data[json_k]
 
+    previous_values = {k: current_app.config.get(k) for k in updates.keys()}
     current_app.config.update(updates)
 
     # Propagate live to instantiated components
@@ -2101,21 +2416,48 @@ def update_settings_endpoint():
     if hasattr(current_app, "output_guard"):
         current_app.output_guard.default_policy = output_sec_policy
 
-    # Persist to Oracle APPLICATION_CONFIG (best-effort; values formatted as strings)
+    # Persist to Oracle APPLICATION_CONFIG and record change audit (old vs new value)
+    changed_by = session.get("admin_user") or "admin"
+    audit_fn = getattr(current_app.oracle_db, "log_config_change", None)
     persisted_keys = 0
     for k, v in updates.items():
         str_val = ",".join(v) if isinstance(v, list) else ("true" if v is True else ("false" if v is False else str(v)))
+        old_raw = previous_values.get(k)
+        old_str = "true" if old_raw is True else ("false" if old_raw is False else str(old_raw if old_raw is not None else ""))
         try:
             if current_app.oracle_db.update_config(k, str_val):
                 persisted_keys += 1
         except Exception:
             pass
+        if old_str != str_val and callable(audit_fn):
+            try:
+                audit_fn(
+                    changed_by=changed_by,
+                    target_type="SETTINGS",
+                    config_key=k,
+                    old_value=old_str,
+                    new_value=str_val,
+                    reason="Administrator settings update",
+                )
+            except Exception:
+                pass
 
     return jsonify({
         "status": "SUCCESS",
         "persisted_keys": persisted_keys,
+        "updated_by": changed_by,
         "settings": Config.get_safe_config(current_app.config),
     })
+
+
+@api_bp.route("/settings/history", methods=["GET"])
+@require_api_key
+def get_settings_history_endpoint():
+    """Return auditable administrator configuration and rule change history."""
+    limit = _safe_int(request.args.get("limit"), 50, 1, 200)
+    fn = getattr(current_app.oracle_db, "get_config_change_history", None)
+    history = fn(limit=limit) if callable(fn) else []
+    return jsonify({"history": history, "total": len(history)})
 
 
 # -----------------------------------------------------------------------------
@@ -2124,6 +2466,7 @@ def update_settings_endpoint():
 
 @api_bp.route("/notifications/status", methods=["GET"])
 @require_api_key
+@require_admin
 def notification_status_endpoint():
     """Return validated SMTP notification configuration status (zero secrets)."""
     return jsonify(current_app.email_service.validate_configuration())
@@ -2133,9 +2476,16 @@ def notification_status_endpoint():
 @require_api_key
 @require_admin
 def notification_history_endpoint():
-    """Return recent security notification dispatch logs."""
+    """Return recent security notification dispatch logs and failure summary."""
     limit = _safe_int(request.args.get("limit"), 50, 1, 200)
-    return jsonify({"history": current_app.email_service.get_history(limit=limit)})
+    history = current_app.email_service.get_history(limit=limit)
+    last_failure = next((h for h in history if h.get("status") in ("FAILED", "VALIDATION_ERROR")), None)
+    return jsonify({
+        "history": history,
+        "total": len(history),
+        "last_failure_reason": (last_failure or {}).get("error_message", ""),
+        "last_failure_category": (last_failure or {}).get("failure_category", ""),
+    })
 
 
 @api_bp.route("/notifications/test", methods=["POST"])
@@ -2210,7 +2560,8 @@ def upload_file_endpoint():
             "error": "Please select a file."
         }), 400
 
-    filename = secure_filename(uploaded_file.filename)
+    raw_name = os.path.basename(str(uploaded_file.filename).replace("\\", "/"))
+    filename = secure_filename(raw_name.replace("..", ""))
 
     if not filename:
         return jsonify({
@@ -2505,6 +2856,28 @@ def upload_file_endpoint():
         output_security_meta=output_security_meta,
         llm_error=llm_error,
     )
+    caller_identity = get_session_identity()
+    upload_ctx = classify_content_context(
+        source_app="FILE_UPLOAD",
+        external_sources=[{"source": filename, "source_type": "UPLOADED_DOCUMENT"}],
+        has_history=False,
+        has_developer_instructions=True,
+    )
+    f_explain = _build_decision_explainability(
+        decision=decision,
+        decision_name=decision_name,
+        risk_score=decision.risk_score,
+        risk_level=decision.risk_level,
+        triggered_indicators=decision.triggered_indicators,
+        explanation=decision.explanation,
+        sanitization_applied=bool(decision.sanitization_applied),
+        requires_approval=bool(decision.requires_approval),
+        context_classification=upload_ctx,
+        output_security_meta=output_security_meta,
+        out_scan_status=f_out_scan,
+        out_decision=f_out_dec,
+        redaction_status=f_red_status,
+    )
     oracle_logged = False
     try:
         log_full = current_app.config.get("PRIVACY_LOG_FULL_PROMPT", False)
@@ -2539,6 +2912,11 @@ def upload_file_endpoint():
             output_scan_status=f_out_scan,
             output_decision=f_out_dec,
             redaction_status=f_red_status,
+            session_ref=caller_identity["session_id"],
+            content_source="UPLOADED_DOCUMENT",
+            trust_level="UNTRUSTED_FILE",
+            config_version=_active_config_version(),
+            explainability=f_explain,
         ))
         if oracle_logged and decision_name == "FLAG" and not log_full and hasattr(current_app.oracle_db, "store_quarantined_prompt"):
             current_app.oracle_db.store_quarantined_prompt(
@@ -2552,15 +2930,28 @@ def upload_file_endpoint():
             "File security audit record could not be saved."
         )
 
-    if decision_name in ("BLOCK", "FLAG") and hasattr(current_app, "email_service"):
+    if (decision_name in ("BLOCK", "FLAG") or float(decision.risk_score or 0.0) >= float(current_app.config.get("NOTIFY_CRITICAL_RISK_MIN", 71) or 71)) and hasattr(current_app, "email_service"):
         try:
-            evt_name = "BLOCKED_REQUEST" if decision_name == "BLOCK" else "FLAGGED_REQUEST"
+            evt_name = (
+                "CRITICAL_ATTACK"
+                if (decision_name == "BLOCK" or float(decision.risk_score or 0.0) >= float(current_app.config.get("NOTIFY_CRITICAL_RISK_MIN", 71) or 71))
+                else "FLAGGED_REQUEST"
+            )
             current_app.email_service.notify_security_event(
                 event_type=evt_name,
                 request_id=request_id,
                 risk_score=decision.risk_score,
                 policy_decision=decision_name,
                 prompt_preview=extracted_text[:160],
+                triggered_rules=decision.triggered_indicators,
+                reason=decision.explanation,
+            )
+            actor_identity = f"{caller_identity.get('username') or ''}|{caller_identity.get('session_id') or ''}|{request.remote_addr or '127.0.0.1'}"
+            current_app.email_service.record_and_check_repeated_activity(
+                actor_key=actor_identity,
+                request_id=request_id,
+                risk_score=decision.risk_score,
+                policy_decision=decision_name,
                 triggered_rules=decision.triggered_indicators,
             )
         except Exception:
@@ -2599,6 +2990,7 @@ def upload_file_endpoint():
         "success": True,
         "request_id": request_id,
         "filename": filename,
+        "safe_filename": f"upload_{request_id}.{extension}",
         "file_type": extension,
         "ocr_used": bool(extraction.get("ocr_used", False)),
         "ocr_engine": extraction.get("ocr_engine"),
@@ -2614,6 +3006,8 @@ def upload_file_endpoint():
         "trace_url": f"/api/traces/{request_id}",
         "ai_response": ai_response,
         "output_security": output_security_meta,
+        "context_classification": upload_ctx,
+        "decision_explainability": f_explain,
         "llm_error": llm_error,
         "response_status": response_status,
         "explanation": decision.explanation,

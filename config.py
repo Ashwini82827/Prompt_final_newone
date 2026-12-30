@@ -103,10 +103,12 @@ class Config:
         "OUTPUT_CUSTOM_SECRET_PATTERNS", ""
     ).strip()
 
-    # SMTP Email & Security Notifications
-    NOTIFICATIONS_ENABLED = os.getenv(
-        "NOTIFICATIONS_ENABLED", "false"
-    ).lower() in ("true", "1", "yes")
+    # SMTP Email & Security Notifications (supports both SMTP_ENABLED / NOTIFICATIONS_ENABLED, SMTP_SENDER / SMTP_FROM_EMAIL, ADMIN_EMAIL / ALERT_RECIPIENTS)
+    NOTIFICATIONS_ENABLED = (
+        os.getenv("SMTP_ENABLED")
+        or os.getenv("NOTIFICATIONS_ENABLED")
+        or "false"
+    ).strip().lower() in ("true", "1", "yes")
 
     SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
     SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
@@ -121,8 +123,27 @@ class Config:
 
     SMTP_USERNAME = os.getenv("SMTP_USERNAME", "").strip()
     SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
-    SMTP_FROM_EMAIL = os.getenv("SMTP_FROM_EMAIL", "").strip()
-    ALERT_RECIPIENTS = os.getenv("ALERT_RECIPIENTS", "").strip()
+    SMTP_FROM_EMAIL = (
+        os.getenv("SMTP_FROM_EMAIL")
+        or os.getenv("SMTP_SENDER")
+        or os.getenv("SMTP_USERNAME")
+        or ""
+    ).strip()
+    ALERT_RECIPIENTS = (
+        os.getenv("ALERT_RECIPIENTS")
+        or os.getenv("ADMIN_EMAIL")
+        or ""
+    ).strip()
+
+    SMTP_TIMEOUT_SECONDS = int(os.getenv("SMTP_TIMEOUT_SECONDS", "10"))
+    SMTP_ASYNC_DISPATCH = os.getenv(
+        "SMTP_ASYNC_DISPATCH", "true"
+    ).lower() in ("true", "1", "yes")
+
+    NOTIFY_CRITICAL_RISK_MIN = int(os.getenv("NOTIFY_CRITICAL_RISK_MIN", "71"))
+    REPEATED_SUSPICIOUS_THRESHOLD = int(os.getenv("REPEATED_SUSPICIOUS_THRESHOLD", "3"))
+    REPEATED_SUSPICIOUS_WINDOW_SECONDS = int(os.getenv("REPEATED_SUSPICIOUS_WINDOW_SECONDS", "300"))
+    ALERT_COOLDOWN_SECONDS = int(os.getenv("ALERT_COOLDOWN_SECONDS", "300"))
 
     NOTIFY_ON_BLOCK = os.getenv(
         "NOTIFY_ON_BLOCK", "true"
@@ -229,6 +250,22 @@ class Config:
             "smtp_password_set": bool(smtp_pwd),
             "smtp_from_email": _val("SMTP_FROM_EMAIL", cls.SMTP_FROM_EMAIL),
             "alert_recipients": _val("ALERT_RECIPIENTS", cls.ALERT_RECIPIENTS),
+            "admin_email": _val("ALERT_RECIPIENTS", cls.ALERT_RECIPIENTS),
+            "smtp_timeout_seconds": int(
+                _val("SMTP_TIMEOUT_SECONDS", cls.SMTP_TIMEOUT_SECONDS)
+            ),
+            "notify_critical_risk_min": int(
+                _val("NOTIFY_CRITICAL_RISK_MIN", cls.NOTIFY_CRITICAL_RISK_MIN)
+            ),
+            "repeated_suspicious_threshold": int(
+                _val("REPEATED_SUSPICIOUS_THRESHOLD", cls.REPEATED_SUSPICIOUS_THRESHOLD)
+            ),
+            "repeated_suspicious_window_seconds": int(
+                _val("REPEATED_SUSPICIOUS_WINDOW_SECONDS", cls.REPEATED_SUSPICIOUS_WINDOW_SECONDS)
+            ),
+            "alert_cooldown_seconds": int(
+                _val("ALERT_COOLDOWN_SECONDS", cls.ALERT_COOLDOWN_SECONDS)
+            ),
 
             "notify_on_block": bool(
                 _val("NOTIFY_ON_BLOCK", cls.NOTIFY_ON_BLOCK)

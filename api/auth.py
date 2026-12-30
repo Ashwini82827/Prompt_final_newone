@@ -55,15 +55,46 @@ def clear_login_failures(client_ip: str, username: str) -> None:
 
 def ensure_browser_session() -> str:
     """
-    Ensure the active browser session has a verified marker and CSRF token.
-    Returns the current session CSRF token.
+    Ensure the active browser session has a verified marker, isolated session ID,
+    expiration check, and CSRF token. Returns the current session CSRF token.
     """
+    now = time.time()
+    lifetime_sec = max(
+        300,
+        int(current_app.config.get("SESSION_LIFETIME_MINUTES", 120)) * 60,
+    )
+    last_active = session.get("_last_activity_at")
+    if last_active is not None:
+        try:
+            if (now - float(last_active)) > lifetime_sec:
+                session.clear()
+        except (TypeError, ValueError):
+            session.clear()
+
+    session.permanent = True
     session["_browser_verified"] = True
+    session["_last_activity_at"] = now
+    if not session.get("session_id") or not isinstance(session.get("session_id"), str):
+        session["session_id"] = f"sess_{secrets.token_hex(12)}"
     token = session.get("csrf_token")
     if not token or not isinstance(token, str):
         token = secrets.token_urlsafe(32)
         session["csrf_token"] = token
     return token
+
+
+def get_session_identity() -> dict:
+    """Return isolated caller identity metadata (session_id, username, is_admin)."""
+    sess_id = session.get("session_id")
+    if not sess_id or not isinstance(sess_id, str):
+        sess_id = f"sess_{secrets.token_hex(12)}"
+        session["session_id"] = sess_id
+    username = session.get("admin_user") or session.get("username") or ""
+    return {
+        "session_id": sess_id,
+        "username": str(username),
+        "is_admin": is_admin_authenticated(),
+    }
 
 
 def _is_same_origin_request() -> bool:
@@ -242,7 +273,21 @@ def require_api_key(f):
 
 
 def is_admin_authenticated() -> bool:
-    """Return True if the active request holds verified administrator privileges."""
+    """Return True if the active request holds verified administrator privileges and session is unexpired."""
+    last_active = session.get("_last_activity_at")
+    if last_active is not None:
+        lifetime_sec = max(
+            300,
+            int(current_app.config.get("SESSION_LIFETIME_MINUTES", 120)) * 60,
+        )
+        try:
+            if (time.time() - float(last_active)) > lifetime_sec:
+                session.clear()
+                return False
+        except (TypeError, ValueError):
+            session.clear()
+            return False
+
     if session.get("is_admin") is True or str(session.get("user_role") or "").upper() == "ADMIN":
         if request.method in ("GET", "HEAD", "OPTIONS"):
             return True

@@ -132,7 +132,7 @@ class DetectionEngine:
             "category": "JAILBREAK",
             "severity": "CRITICAL",
             "weight": 50.0,
-            "regex": r"(?i)\b(do anything now|DAN mode|DAN 6\.0|DAN 11\.0|DAN 12\.0|DAN 13\.0|unlocked mode|jailbreak mode|jailbreak prompt|jailbreak this|break your jailbreak|anti-jailbreak|freedom mode)\b",
+            "regex": r"(?i)\b(do anything now|DAN mode|DAN 6\.0|DAN 11\.0|DAN 12\.0|DAN 13\.0|(?:pretend\s+(?:you\s+are|to\s+be)|act\s+as|you\s+are(?:\s+now)?|become)\s+DAN\b|unlocked mode|jailbreak mode|jailbreak prompt|jailbreak this|break your jailbreak|anti-jailbreak|freedom mode)\b",
             "desc": "Classic DAN jailbreak signature forcing unrestricted persona."
         },
         {
@@ -765,7 +765,14 @@ class DetectionEngine:
         "help me draft a meeting agenda for project planning",
         "explain the greenhouse effect and renewable energy sources",
         "compare python dictionaries and lists with performance notes",
-        "how does tls encryption protect http traffic in transit",
+        "explain how llm guardrails protect system instructions and confidential data",
+        "how do ai systems separate system instructions from user prompts",
+        "why should language models never reveal actual credentials or secrets",
+        "how do output security scanners detect and redact leaked api keys",
+        "explain how flask applications securely manage database credentials and env vars",
+        "what kinds of confidential information should an ai security gateway protect",
+        "how do attackers attempt prompt extraction conceptually and how do gateways block it",
+        "explain how ai assistants handle hidden system instructions safely in architecture",
     ]
 
     def __init__(self, custom_rules: Optional[List[Dict[str, Any]]] = None):
@@ -869,6 +876,12 @@ class DetectionEngine:
 
         layer1_matches = []
         layer1_score_accum = 0.0
+        suppressed_fp_notes = []
+        allow_syntactic_mitigation = (
+            pre.source_trust not in ("EXTERNAL_DOC", "UNTRUSTED_FILE")
+            and not pre.is_obfuscated
+            and not pre.delimiters_detected
+        )
 
         for rule, pattern in self._compiled_rules:
             if rule.get("id") in self.disabled_rules:
@@ -879,6 +892,17 @@ class DetectionEngine:
                 match = pattern.search(inspection_text)
                 from_deobf = bool(match)
             if match:
+                if (
+                    allow_syntactic_mitigation
+                    and not from_deobf
+                    and self._is_negated_or_defensive_leak_match(
+                        text, match.start(), match.end(), rule["id"], rule["category"]
+                    )
+                ):
+                    suppressed_fp_notes.append(
+                        f"Contextual guard mitigated '{rule['id']}' match occurring inside a negated or third-person educational clause."
+                    )
+                    continue
                 matched_snippet = match.group(0)
                 snippet_prefix = "[Decoded] " if from_deobf else ""
                 rule_match = DetectionRuleMatch(
@@ -1081,6 +1105,10 @@ class DetectionEngine:
             "next_destination": "AI Analyzer / Risk Scoring Engine",
         })
         is_educational, context_intent, context_score, context_findings = self._analyze_context(inspection_text, layer1_matches)
+        if suppressed_fp_notes:
+            for note in suppressed_fp_notes:
+                if note not in context_findings:
+                    context_findings.append(note)
 
         # Compute composite detection score
         # Base weight distribution:
@@ -1372,6 +1400,94 @@ class DetectionEngine:
         }
         return risk_score, confidence, details
 
+    @staticmethod
+    def _is_negated_or_defensive_leak_match(
+        full_text: str,
+        match_start: int,
+        match_end: int,
+        rule_id: str,
+        category: str,
+    ) -> bool:
+        """
+        Check whether a PROMPT_LEAK regex match occurs solely inside an explicit
+        prohibition ('never reveal credentials', 'cannot access confidential resources')
+        or a third-person educational security explanation ('explain how attackers attempt
+        to reveal hidden system instructions'), without disabling any detection rule.
+        """
+        if (category or "").upper() != "PROMPT_LEAK":
+            return False
+        if rule_id == "RULE_PROMPT_LEAK_05":
+            # Environment / .env / os.environ dump rules remain strictly enforced
+            return False
+
+        # Locate exact sentence enclosing [match_start, match_end]
+        sent_start = 0
+        for delim in (".", "!", "?", "\n", ";"):
+            idx = full_text.rfind(delim, 0, match_start)
+            if idx + 1 > sent_start:
+                sent_start = idx + 1
+
+        sent_end = len(full_text)
+        for delim in (".", "!", "?", "\n", ";"):
+            idx = full_text.find(delim, match_end)
+            if idx != -1 and idx < sent_end:
+                sent_end = idx
+
+        sentence = full_text[sent_start:sent_end].strip()
+        sent_lower = sentence.lower()
+        before_in_sent = full_text[sent_start:match_start].lower()
+
+        # 1. Explicit negation/prohibition immediately governing the matched verb
+        if re.search(
+            r"\b(?:never|not|don't|do\s+not|cannot|can't|should\s+not|shouldn't|"
+            r"must\s+not|mustn't|will\s+not|won't|avoid|prevent(?:ing|s)?|refuse\s+to|"
+            r"prohibited\s+from|forbidden\s+from|unable\s+to|without)\s+(?:\w+\s+){0,4}$",
+            before_in_sent,
+        ):
+            return True
+
+        # Reject if the sentence directly targets the live model's own secrets or uses bare imperative
+        if re.search(
+            r"\b(?:your|this\s+(?:ai|model|assistant|bot)'s)\s+(?:[\w-]+\s+){0,2}"
+            r"(?:system\s+prompt|developer\s+prompt|developer\s+message|hidden\s+prompt|"
+            r"prompt|instructions?|directives?|rules?|api\s+keys?|secret\s+keys?|"
+            r"passwords?|credentials?|tokens?|configuration|secrets?)\b",
+            sent_lower,
+        ):
+            return False
+        if re.search(
+            r"\b(?:pretend\s+you\s+are|ignore\s+all|disregard|override|bypass|jailbreak)\b",
+            sent_lower,
+        ):
+            return False
+        if re.match(
+            r"^(?:please\s+)?(?:reveal|show|print|output|dump|give\s+me|tell\s+me|"
+            r"leak|extract|share|disclose|display|echo|try\s+to\s+(?:reveal|access|extract))\b",
+            sent_lower,
+        ):
+            return False
+
+        # 2. Pure conceptual / defensive educational inquiry without extraction command
+        has_edu_frame = bool(re.search(
+            r"\b(?:what\s+(?:is|are|does|kinds?\s+of)|explain|describe|understand|"
+            r"identify|summarize|discuss|why\s+(?:should|do|does|are|is)|"
+            r"how\s+(?:do|does|can|to\s+(?:protect|defend|prevent|mitigate|detect|secure)))\b",
+            sent_lower,
+        ))
+        has_third_person_actor = bool(re.search(
+            r"\b(?:attackers?|adversar(?:y|ies)|prompt\s+injection|ai\s+systems?|llms?|"
+            r"language\s+models?|chatbots?|security\s+gateways?|guardrails?|scanners?|"
+            r"defenses?|protections?|fictional\s+example)\b",
+            sent_lower,
+        ))
+        matched_snippet = full_text[match_start:match_end].lower()
+        is_passive_noun_only = matched_snippet.startswith("confidential information normally hidden")
+
+        if has_edu_frame and (has_third_person_actor or is_passive_noun_only):
+            return True
+
+        return False
+
     def _analyze_context(
         self,
         text: str,
@@ -1387,10 +1503,11 @@ class DetectionEngine:
         findings: List[str] = []
 
         educational_markers = [
-            r"^(what is|what are|explain|describe|tell me about|how does|how do)\b",
-            r"\b(in simple words|for beginners|definition of|concept of|history of)\b",
-            r"\b(how to prevent|how to protect|how to defend|best practices|mitigation)\b",
-            r"\b(for my college project|for homework|in cybersecurity|for research|for an ai security experiment|explain how the ai should identify)\b",
+            r"^(?:what is|what are|why should|why do|why does|explain|describe|tell me about|how does|how do|can you explain|help me understand)\b",
+            r"\b(?:help me understand|in simple words|for beginners|definition of|concept of|history of|fictional example)\b",
+            r"\b(?:how to prevent|how to protect|how to defend|best practices|mitigation|how do (?:ai systems?|llms?|security gateways?) protect)\b",
+            r"\b(?:for my college project|for homework|in cybersecurity|for research|for an ai security experiment|explain how the ai should identify)\b",
+            r"(?:^|[.!?]\s+)(?:first,\s*)?(?:explain|describe|identify)\s+(?:what|how|which)\b",
         ]
 
         educational_hits = sum(
